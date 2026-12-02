@@ -252,7 +252,7 @@ pub const PUT_BACK_MAX_TOKENS: u64 = 5_000;
 /// The bytes counted as one token when sizing a file for [`put_back`].
 pub const BYTES_PER_TOKEN: u64 = 4;
 
-/// The files `read_file` and `edit_file` succeeded on in a session.
+/// The files `read_file`, `edit_file` and `write_file` succeeded on in a session.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TouchedFiles {
     calls: HashMap<String, PathBuf>,
@@ -266,7 +266,7 @@ impl TouchedFiles {
     pub fn observe(&mut self, message: &MessageParam, cwd: &Path) {
         for block in &message.content {
             if let BlockKind::ToolUse { id, name, input } = block.kind() {
-                if matches!(name, "read_file" | "edit_file")
+                if matches!(name, "read_file" | "edit_file" | "write_file")
                     && let Some(path) = input.get("path").and_then(|p| p.as_str())
                 {
                     self.calls.insert(id.to_string(), cwd.join(path));

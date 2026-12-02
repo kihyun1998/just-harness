@@ -2,7 +2,8 @@
 //! `tests/fixtures/<scenario>/`: for each request, `NN.request.json` holds its
 //! JSON body (headers, and so the key, are not stored), `NN.body` the response
 //! body bytes as received and `NN.json` the response status, kept headers and
-//! chunk sizes. `shell` and `edit_file` calls are asked about at the terminal.
+//! chunk sizes. `shell`, `edit_file` and `write_file` calls are asked about at
+//! the terminal.
 //! Fixtures are written only when every scenario finished with 200 responses.
 //! Needs `ANTHROPIC_API_KEY`; spends API credit. Run: `cargo run --example record`.
 

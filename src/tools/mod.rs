@@ -14,11 +14,13 @@ mod edit;
 mod read;
 mod search;
 mod shell;
+mod write;
 
 pub use edit::EditFile;
 pub use read::{FileKind, ReadFile, file_kind, render_notebook};
 pub use search::Search;
 pub use shell::Shell;
+pub use write::WriteFile;
 
 /// What a tool call returns: what it says, and whether it failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,13 +241,45 @@ impl ToolSet {
     }
 }
 
-/// The four built-in tools.
+/// The five built-in tools.
 pub fn builtin() -> ToolSet {
     ToolSet::new()
         .with(ReadFile)
         .with(EditFile)
+        .with(WriteFile)
         .with(Shell)
         .with(Search)
+}
+
+fn path_and_target(input: &Value, ctx: &ToolContext) -> String {
+    let path = input.get("path").and_then(Value::as_str).unwrap_or("");
+    match ctx.resolve(path) {
+        Ok(resolved) if ctx.display(&resolved) != path => {
+            format!("{path} -> {}", ctx.display(&resolved))
+        }
+        _ => path.to_string(),
+    }
+}
+
+fn path_key(input: &Value) -> String {
+    input
+        .get("path")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .unwrap_or_else(|| input.to_string())
+}
+
+fn push_lines(out: &mut String, prefix: &str, text: &str) {
+    for line in text.lines() {
+        out.push_str(&format!("\n{prefix} {line}"));
+    }
+}
+
+fn write_whole(path: &Path, content: &str, shown: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{shown}: {e}"))?;
+    }
+    std::fs::write(path, content).map_err(|e| format!("{shown}: {e}"))
 }
 
 /// The string argument `key`, or why it is missing.

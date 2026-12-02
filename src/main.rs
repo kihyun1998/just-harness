@@ -286,7 +286,7 @@ fn system_prompt(cwd: &Path, memory: Option<&Path>) -> String {
              pointing to each file in {memory}/MEMORY.md; the start of each session shows you \
              its first {lines} lines, up to {bytes} bytes. Update a file rather than writing a \
              second one, and delete what turns out wrong. Read and write these files with \
-             read_file and edit_file, by their absolute paths.",
+             read_file, edit_file and write_file, by their absolute paths.",
             memory = memory.display(),
             lines = INDEX_MAX_LINES,
             bytes = INDEX_MAX_BYTES,

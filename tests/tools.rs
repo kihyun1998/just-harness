@@ -593,6 +593,175 @@ async fn edit_file_with_an_empty_old_string_fills_an_existing_empty_file() {
 }
 
 #[tokio::test]
+async fn write_file_creates_a_file_and_the_folders_above_it() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let (out, err) = call(
+        dir.path(),
+        "write_file",
+        json!({ "path": "new/deep/c.txt", "content": "one\ntwo\n" }),
+    )
+    .await;
+
+    assert!(!err, "{out}");
+    assert_eq!(out, "Created new/deep/c.txt (2 lines)");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("new/deep/c.txt")).unwrap(),
+        "one\ntwo\n"
+    );
+}
+
+#[tokio::test]
+async fn write_file_overwrites_a_file_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.txt", "old first\nold second\nold third\n");
+
+    let (out, err) = call(
+        dir.path(),
+        "write_file",
+        json!({ "path": "a.txt", "content": "new\n" }),
+    )
+    .await;
+
+    assert!(!err, "{out}");
+    assert_eq!(out, "Overwrote a.txt (1 lines)");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "new\n"
+    );
+}
+
+#[tokio::test]
+async fn write_file_refuses_to_overwrite_a_file_that_is_not_utf8() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = b"caf\xe9\n".to_vec();
+    let mut utf16 = vec![0xff, 0xfe];
+    utf16.extend("hi\n".encode_utf16().flat_map(u16::to_le_bytes));
+    std::fs::write(dir.path().join("legacy.txt"), &legacy).unwrap();
+    std::fs::write(dir.path().join("utf16.txt"), &utf16).unwrap();
+
+    for (path, before) in [("legacy.txt", &legacy), ("utf16.txt", &utf16)] {
+        let (out, err) = call(
+            dir.path(),
+            "write_file",
+            json!({ "path": path, "content": "new\n" }),
+        )
+        .await;
+
+        assert!(err, "{path}: {out}");
+        assert_eq!(
+            out,
+            format!(
+                "{path}: not UTF-8 text, so nothing was written. write_file writes UTF-8 and \
+                 does not convert a file's encoding: change the file with `shell` in its own \
+                 encoding, or delete it first to replace it with UTF-8 text"
+            )
+        );
+        assert_eq!(&std::fs::read(dir.path().join(path)).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn write_file_refuses_a_folder_or_a_pipe_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("folder")).unwrap();
+    let status = std::process::Command::new("mkfifo")
+        .arg(dir.path().join("pipe.txt"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    for path in ["folder", "pipe.txt"] {
+        let (out, err) = call(
+            dir.path(),
+            "write_file",
+            json!({ "path": path, "content": "new\n" }),
+        )
+        .await;
+
+        assert!(err, "{path}: {out}");
+        assert_eq!(
+            out,
+            format!("{path}: not a regular file, so nothing was written")
+        );
+    }
+    assert!(dir.path().join("folder").is_dir());
+}
+
+#[tokio::test]
+async fn write_file_stays_in_the_working_folder_and_away_from_env_files() {
+    let outer = tempfile::tempdir().unwrap();
+    write(outer.path(), "other.txt", "keep");
+    write(outer.path(), "work/.env", "KEY=secret\n");
+    write(outer.path(), "work/.env.example", "KEY=\n");
+    let root = outer.path().join("work");
+    std::os::unix::fs::symlink(outer.path().join("made.txt"), root.join("dangling.txt")).unwrap();
+    std::os::unix::fs::symlink(root.join(".env"), root.join("settings.txt")).unwrap();
+
+    for path in ["../other.txt", "../made.txt"] {
+        let (out, err) = call(&root, "write_file", json!({ "path": path, "content": "x" })).await;
+        assert!(
+            err && out.contains("outside the working folder"),
+            "{path}: {out}"
+        );
+    }
+    let (dangling, dangling_err) = call(
+        &root,
+        "write_file",
+        json!({ "path": "dangling.txt", "content": "x" }),
+    )
+    .await;
+    assert!(dangling_err, "{dangling}");
+    for path in [".env", "app/.env.local", "settings.txt"] {
+        let (out, err) = call(&root, "write_file", json!({ "path": path, "content": "x" })).await;
+        assert!(err && out.contains("may hold secrets"), "{path}: {out}");
+    }
+    let (example, example_err) = call(
+        &root,
+        "write_file",
+        json!({ "path": ".env.example", "content": "KEY=example\n" }),
+    )
+    .await;
+
+    assert_eq!(
+        std::fs::read_to_string(outer.path().join("other.txt")).unwrap(),
+        "keep"
+    );
+    assert!(!outer.path().join("made.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join(".env")).unwrap(),
+        "KEY=secret\n"
+    );
+    assert!(!root.join("app").exists());
+    assert!(!example_err, "{example}");
+    assert_eq!(
+        std::fs::read_to_string(root.join(".env.example")).unwrap(),
+        "KEY=example\n"
+    );
+}
+
+#[tokio::test]
+async fn write_file_writes_a_replacement_character_like_any_other() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "old.txt", "plain\n");
+
+    for path in ["old.txt", "fresh.txt"] {
+        let (out, err) = call(
+            dir.path(),
+            "write_file",
+            json!({ "path": path, "content": "bad \u{fffd} here\n" }),
+        )
+        .await;
+
+        assert!(!err, "{path}: {out}");
+        assert_eq!(
+            std::fs::read(dir.path().join(path)).unwrap(),
+            b"bad \xef\xbf\xbd here\n"
+        );
+    }
+}
+
+#[tokio::test]
 async fn read_and_edit_refuse_env_files_but_not_the_example() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), ".env", "ANTHROPIC_API_KEY=sk-ant-secret\n");
@@ -637,7 +806,7 @@ impl just_harness::agent::Approver for DenyAll {
 }
 
 #[tokio::test]
-async fn shell_and_edit_file_ask_first_while_read_file_and_search_do_not() {
+async fn shell_edit_file_and_write_file_ask_first_while_read_file_and_search_do_not() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "a.txt", "keep\n");
     let calls = [
@@ -649,6 +818,16 @@ async fn shell_and_edit_file_ask_first_while_read_file_and_search_do_not() {
             json!({ "path": "a.txt", "old_string": "keep", "new_string": "gone" }),
         ),
         ("toolu_4", "shell", json!({ "command": "touch ran.txt" })),
+        (
+            "toolu_5",
+            "write_file",
+            json!({ "path": "a.txt", "content": "gone\n" }),
+        ),
+        (
+            "toolu_6",
+            "write_file",
+            json!({ "path": "b.txt", "content": "new\n" }),
+        ),
     ];
     let transport = FakeTransport::new()
         .respond(200, vec![&tool_reply(&calls, "tool_use")])
@@ -667,12 +846,16 @@ async fn shell_and_edit_file_ask_first_while_read_file_and_search_do_not() {
         .await
         .unwrap();
 
-    assert_eq!(approver.0, vec!["edit_file", "shell"]);
+    assert_eq!(
+        approver.0,
+        vec!["edit_file", "shell", "write_file", "write_file"]
+    );
     assert_eq!(
         std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
         "keep\n"
     );
     assert!(!dir.path().join("ran.txt").exists());
+    assert!(!dir.path().join("b.txt").exists());
     let results = &sent_body(&transport, 1)["messages"][2]["content"];
     assert_eq!(results[0]["content"], "     1\tkeep");
     assert_eq!(results[1]["content"], "a.txt:1:keep");
@@ -744,6 +927,94 @@ async fn approval_requests_show_the_command_or_the_edit_and_its_real_target() {
             "notes.txt -> real.txt\n- keep\n+ gone\n+ more".into(),
             "notes.txt".into()
         )
+    );
+}
+
+#[tokio::test]
+async fn write_file_approval_says_what_it_overwrites_and_shows_the_new_content() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "real.txt", "old content\n");
+    std::os::unix::fs::symlink(dir.path().join("real.txt"), dir.path().join("notes.txt")).unwrap();
+    let calls = [
+        (
+            "toolu_1",
+            "write_file",
+            json!({ "path": "notes.txt", "content": "first\nsecond\n" }),
+        ),
+        (
+            "toolu_2",
+            "write_file",
+            json!({ "path": "new/c.txt", "content": "hello\n" }),
+        ),
+    ];
+    let transport = FakeTransport::new()
+        .respond(200, vec![&tool_reply(&calls, "tool_use")])
+        .respond(200, vec![&text_reply("ok", "end_turn")]);
+    let context = ToolContext::new(dir.path()).unwrap();
+    let agent = Agent::new(
+        Client::with_transport(config(), &transport),
+        "claude-haiku-5-5",
+        builtin(),
+        context,
+    );
+    let mut approver = Recorder(Vec::new());
+
+    agent
+        .run_turn(&mut vec![user("go")], &mut (), &mut approver)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        approver.0,
+        vec![
+            (
+                "write_file".into(),
+                "notes.txt -> real.txt\n(overwrites the file's 12 bytes)\n+ first\n+ second".into(),
+                "notes.txt".into()
+            ),
+            (
+                "write_file".into(),
+                "new/c.txt\n(new file)\n+ hello".into(),
+                "new/c.txt".into()
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn write_file_approval_calls_a_file_new_only_when_it_is_not_there() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "locked/f.txt", "abc");
+    let locked = dir.path().join("locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let calls = [(
+        "toolu_1",
+        "write_file",
+        json!({ "path": "locked/f.txt", "content": "new\n" }),
+    )];
+    let transport = FakeTransport::new()
+        .respond(200, vec![&tool_reply(&calls, "tool_use")])
+        .respond(200, vec![&text_reply("ok", "end_turn")]);
+    let context = ToolContext::new(dir.path()).unwrap();
+    let agent = Agent::new(
+        Client::with_transport(config(), &transport),
+        "claude-haiku-5-5",
+        builtin(),
+        context,
+    );
+    let mut approver = Recorder(Vec::new());
+
+    agent
+        .run_turn(&mut vec![user("go")], &mut (), &mut approver)
+        .await
+        .unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(approver.0[0].1, "locked/f.txt\n+ new");
+    assert_eq!(
+        std::fs::read_to_string(locked.join("f.txt")).unwrap(),
+        "abc"
     );
 }
 

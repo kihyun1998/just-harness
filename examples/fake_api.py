@@ -9,6 +9,7 @@ What comes back depends on the last user line that is not a carried message:
 
   read X      a read_file call on X; after its result, "done"
   edit X      an edit_file call creating X; after its result, "done"
+  write X     a write_file call writing "written" to X; after its result, "done"
   big         95,000 input tokens reported for the turn
   long        30,000 input tokens, 95,000 once a tool result has come back
   huge        a 40,000-byte reply
@@ -186,6 +187,10 @@ class Handler(BaseHTTPRequestHandler):
             path = line.split("edit ", 1)[1].split()[0]
             tool_input = {"path": path, "old_string": "", "new_string": "edited\n"}
             reply = tool_reply(call_id, "edit_file", tool_input, tokens)
+        elif "write " in line:
+            path = line.split("write ", 1)[1].split()[0]
+            tool_input = {"path": path, "content": "written\n"}
+            reply = tool_reply(call_id, "write_file", tool_input, tokens)
         elif line.endswith("huge"):
             reply = text_reply("Z" * 40_000, tokens)
         else:

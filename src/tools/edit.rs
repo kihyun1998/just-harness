@@ -1,6 +1,9 @@
 use serde_json::{Value, json};
 
-use super::{Tool, ToolContext, ToolFuture, ToolOutput, str_arg};
+use super::{
+    Tool, ToolContext, ToolFuture, ToolOutput, path_and_target, path_key, push_lines, str_arg,
+    write_whole,
+};
 use crate::api;
 
 /// Replaces one exact occurrence of a string in a file.
@@ -40,31 +43,17 @@ impl Tool for EditFile {
     /// text as `- ` lines and the new as `+ ` lines.
     fn approval_preview(&self, input: &Value, ctx: &ToolContext) -> String {
         let field = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or("");
-        let path = field("path");
-        let mut out = match ctx.resolve(path) {
-            Ok(resolved) if ctx.display(&resolved) != path => {
-                format!("{path} -> {}", ctx.display(&resolved))
-            }
-            _ => path.to_string(),
-        };
+        let mut out = path_and_target(input, ctx);
         if field("old_string").is_empty() {
             out.push_str("\n(new or empty file)");
         }
-        for line in field("old_string").lines() {
-            out.push_str(&format!("\n- {line}"));
-        }
-        for line in field("new_string").lines() {
-            out.push_str(&format!("\n+ {line}"));
-        }
+        push_lines(&mut out, "-", field("old_string"));
+        push_lines(&mut out, "+", field("new_string"));
         out
     }
 
     fn approval_key(&self, input: &Value) -> String {
-        input
-            .get("path")
-            .and_then(Value::as_str)
-            .map(String::from)
-            .unwrap_or_else(|| input.to_string())
+        path_key(input)
     }
 }
 
@@ -81,10 +70,7 @@ fn edit(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
                 "{shown}: exists and is not empty; give the text to replace in `old_string`"
             ));
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{shown}: {e}"))?;
-        }
-        std::fs::write(&path, new).map_err(|e| format!("{shown}: {e}"))?;
+        write_whole(&path, new, &shown)?;
         return Ok(ToolOutput::ok(format!(
             "Wrote {shown} ({} lines)",
             new.lines().count()

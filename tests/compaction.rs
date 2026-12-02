@@ -321,6 +321,19 @@ fn only_a_successful_read_or_edit_counts_as_touching_a_file() {
 }
 
 #[test]
+fn a_successful_write_counts_as_touching_a_file() {
+    let cwd = Path::new("/work");
+    let touched = touched_by(
+        &[
+            ("write_file", "written.rs", false),
+            ("write_file", "refused.rs", true),
+        ],
+        cwd,
+    );
+    assert_eq!(touched.paths(), [PathBuf::from("/work/written.rs")]);
+}
+
+#[test]
 fn a_call_with_no_result_does_not_count() {
     let cwd = Path::new("/work");
     let mut touched = TouchedFiles::default();
