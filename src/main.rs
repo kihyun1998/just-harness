@@ -25,8 +25,8 @@ use just_harness::memory::{
     memory_dir,
 };
 use just_harness::session::{
-    FORMAT_VERSION, Prompt as SessionPrompt, SessionLog, SessionMeta, find_by_id, latest, load,
-    new_id, now_secs, sessions_dir, sessions_root,
+    FORMAT_VERSION, Prompt as SessionPrompt, SessionLog, SessionMeta, find_by_id, latest, new_id,
+    now_secs, sessions_dir, sessions_root,
 };
 use just_harness::tools::{ToolContext, ToolOutput, builtin};
 use serde_json::Value;
@@ -607,7 +607,7 @@ fn open_session(
         Start::Resume(id) => find_by_id(root, dir, id).map_err(|e| printable(&e))?,
     };
     let fail = |e: std::io::Error| printable(&e.to_string());
-    let loaded = load(&path).map_err(fail)?;
+    let (mut file, loaded) = SessionLog::resume(&path).map_err(fail)?;
     if loaded.skipped > 0 {
         println!(
             "[{} unreadable line(s) in the session file were skipped]",
@@ -622,17 +622,14 @@ fn open_session(
             printable(&cwd_text)
         );
     }
-    let mut file = SessionLog::open(&path).map_err(fail)?;
     if let Some(at) = loaded.cut_at {
         println!(
             "[a tool call at message {} has no recorded result; the history is cut there]",
             at + 1
         );
-        file.drop_to(at).map_err(fail)?;
     }
-    if let Some(repair) = &loaded.repair {
+    if loaded.repair.is_some() {
         println!("[the session ended during a tool call; it is answered as having no result]");
-        file.append(repair).map_err(fail)?;
     }
     let prompt = match loaded.prompt {
         Some(recorded) => {

@@ -13,7 +13,7 @@
 //! context carries from there on, or `{"type":"block_removed",...RemovedBlock}`,
 //! a block taken out as [`replace_block`] does.
 
-use std::fs::{DirBuilder, File, OpenOptions};
+use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -50,7 +50,8 @@ pub struct Prompt {
     pub tools: Vec<crate::api::Tool>,
 }
 
-/// An open session file that messages are appended to.
+/// An open session file that messages are appended to. It holds a lock on
+/// the file until it is dropped, so no other `SessionLog` opens the file.
 pub struct SessionLog {
     path: PathBuf,
     file: File,
@@ -68,6 +69,7 @@ impl SessionLog {
             .create_new(true)
             .mode(0o600)
             .open(&path)?;
+        lock(&file, &path)?;
         let mut log = Self { path, file };
         let mut line = serde_json::to_value(meta)?;
         line["type"] = json!("session");
@@ -76,24 +78,53 @@ impl SessionLog {
     }
 
     /// Opens an existing session file to append to it. A file whose last
-    /// line has no line end gets one first.
+    /// line has no line end gets one first. A file another `SessionLog`
+    /// holds is refused with [`ErrorKind::WouldBlock`], and nothing is
+    /// written to it.
     pub fn open(path: &Path) -> std::io::Result<Self> {
-        let mut file = OpenOptions::new().read(true).append(true).open(path)?;
-        let mut last = [0u8; 1];
-        let cut = file.seek(SeekFrom::End(-1)).is_ok()
-            && file.read_exact(&mut last).is_ok()
-            && last[0] != b'\n';
-        if cut {
-            file.write_all(b"\n")?;
-        }
-        Ok(Self {
+        let mut log = Self {
+            path: path.to_path_buf(),
+            file: open_locked(path)?,
+        };
+        log.end_last_line()?;
+        Ok(log)
+    }
+
+    /// Opens a session file to continue it: locks it, reads it as [`load`]
+    /// does, and only then gives a cut last line its line end, as
+    /// [`open`](Self::open) does, and records the cut and the repair it found.
+    /// A file another `SessionLog` holds is refused before it is read, and a
+    /// file [`load`] refuses is left as it was.
+    pub fn resume(path: &Path) -> std::io::Result<(Self, Loaded)> {
+        let file = open_locked(path)?;
+        let loaded = read_session(path, &file)?;
+        let mut log = Self {
             path: path.to_path_buf(),
             file,
-        })
+        };
+        log.end_last_line()?;
+        if let Some(at) = loaded.cut_at {
+            log.drop_to(at)?;
+        }
+        if let Some(repair) = &loaded.repair {
+            log.append(repair)?;
+        }
+        Ok((log, loaded))
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn end_last_line(&mut self) -> std::io::Result<()> {
+        let mut last = [0u8; 1];
+        let cut = self.file.seek(SeekFrom::End(-1)).is_ok()
+            && self.file.read_exact(&mut last).is_ok()
+            && last[0] != b'\n';
+        if cut {
+            self.file.write_all(b"\n")?;
+        }
+        Ok(())
     }
 
     /// Appends one message.
@@ -150,6 +181,22 @@ impl SessionLog {
     }
 }
 
+fn open_locked(path: &Path) -> std::io::Result<File> {
+    let file = OpenOptions::new().read(true).append(true).open(path)?;
+    lock(&file, path)?;
+    Ok(file)
+}
+
+fn lock(file: &File, path: &Path) -> std::io::Result<()> {
+    file.try_lock().map_err(|e| match e {
+        TryLockError::WouldBlock => std::io::Error::new(
+            ErrorKind::WouldBlock,
+            format!("{}: another REPL is running this session", path.display()),
+        ),
+        TryLockError::Error(e) => e,
+    })
+}
+
 /// A session file read back.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Loaded {
@@ -182,7 +229,11 @@ pub struct Loaded {
 /// format version or older; a later line that does not parse is skipped and
 /// counted.
 pub fn load(path: &Path) -> std::io::Result<Loaded> {
-    let mut lines = BufReader::new(File::open(path)?).lines();
+    read_session(path, File::open(path)?)
+}
+
+fn read_session(path: &Path, file: impl Read) -> std::io::Result<Loaded> {
+    let mut lines = BufReader::new(file).lines();
     let meta = read_meta(path, lines.next().transpose()?)?;
 
     let mut history: Vec<MessageParam> = Vec::new();

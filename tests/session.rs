@@ -951,3 +951,138 @@ fn a_removed_image_is_remembered_as_refused_on_load() {
 
     assert_eq!(loaded.touched.refused(), ["ZGF0YQ=="]);
 }
+
+#[test]
+fn a_session_file_held_by_one_log_is_refused_to_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let created = SessionLog::create(dir.path(), &meta("s1")).unwrap();
+    let path = created.path().to_path_buf();
+
+    let err = SessionLog::open(&path)
+        .err()
+        .expect("a second open of a created file");
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+    drop(created);
+    let opened = SessionLog::open(&path).unwrap();
+    let err = SessionLog::open(&path)
+        .err()
+        .expect("a second open of an opened file");
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    drop(opened);
+}
+
+#[test]
+fn a_resume_refused_while_the_holder_runs_a_tool_leaves_the_file_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut holder = SessionLog::create(dir.path(), &meta("s1")).unwrap();
+    holder.append(&text(Role::User, "list files")).unwrap();
+    holder.append(&tool_call("toolu_1")).unwrap();
+    let before = std::fs::read(holder.path()).unwrap();
+
+    let err = SessionLog::resume(holder.path())
+        .err()
+        .expect("a resume of a held file");
+
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(err.to_string().contains("s1.jsonl"), "{err}");
+    assert_eq!(std::fs::read(holder.path()).unwrap(), before);
+}
+
+#[test]
+fn a_resume_records_the_repair_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut log = SessionLog::create(dir.path(), &meta("s1")).unwrap();
+    log.append(&text(Role::User, "list files")).unwrap();
+    log.append(&tool_call("toolu_1")).unwrap();
+    let path = log.path().to_path_buf();
+    drop(log);
+
+    let (resumed, loaded) = SessionLog::resume(&path).unwrap();
+    drop(resumed);
+
+    assert!(loaded.repair.is_some());
+    let again = load(&path).unwrap();
+    assert_eq!(again.repair, None);
+    assert_eq!(again.history, loaded.history);
+}
+
+#[test]
+fn a_resume_records_the_cut_as_a_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut log = SessionLog::create(dir.path(), &meta("s1")).unwrap();
+    log.append(&text(Role::User, "list files")).unwrap();
+    log.append(&tool_call("toolu_1")).unwrap();
+    log.append(&text(Role::User, "never mind")).unwrap();
+    let path = log.path().to_path_buf();
+    drop(log);
+
+    let (resumed, loaded) = SessionLog::resume(&path).unwrap();
+    drop(resumed);
+
+    assert_eq!(loaded.cut_at, Some(1));
+    let again = load(&path).unwrap();
+    assert_eq!(again.cut_at, None);
+    assert_eq!(again.history, vec![text(Role::User, "list files")]);
+}
+
+#[test]
+fn a_resume_of_a_file_that_is_not_a_session_leaves_it_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, b"my notes").unwrap();
+
+    let err = SessionLog::resume(&path)
+        .err()
+        .expect("a resume of a file that is not a session");
+
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(std::fs::read(&path).unwrap(), b"my notes");
+}
+
+#[test]
+fn a_resume_of_a_newer_format_leaves_the_file_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s1.jsonl");
+    let mut newer = serde_json::to_value(meta("s1")).unwrap();
+    newer["type"] = json!("session");
+    newer["version"] = json!(FORMAT_VERSION + 1);
+    let mut bytes = serde_json::to_vec(&newer).unwrap();
+    bytes.extend_from_slice(b"\n{\"type\":\"message\",\"message\":{\"role\":\"us");
+    std::fs::write(&path, &bytes).unwrap();
+
+    let err = SessionLog::resume(&path)
+        .err()
+        .expect("a resume of a newer format");
+
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("newer"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn a_resume_after_a_cut_last_line_appends_on_a_new_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut log = SessionLog::create(dir.path(), &meta("s1")).unwrap();
+    log.append(&text(Role::User, "first")).unwrap();
+    let path = log.path().to_path_buf();
+    drop(log);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.extend_from_slice(b"{\"type\":\"message\",\"message\":{\"role\":\"us");
+    std::fs::write(&path, bytes).unwrap();
+
+    let (mut resumed, loaded) = SessionLog::resume(&path).unwrap();
+    resumed
+        .append(&text(Role::User, "after the crash"))
+        .unwrap();
+    drop(resumed);
+
+    assert_eq!(loaded.skipped, 1);
+    assert_eq!(
+        load(&path).unwrap().history,
+        vec![
+            text(Role::User, "first"),
+            text(Role::User, "after the crash")
+        ]
+    );
+}
