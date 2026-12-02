@@ -274,6 +274,72 @@ fn an_instruction_file_linking_outside_its_folder_or_to_a_secret_is_not_read() {
 }
 
 #[test]
+fn an_instruction_file_linking_to_a_secret_is_not_read_whatever_the_case_of_its_name() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    write(work.path(), ".ENV", "KEY=sk-upper");
+    write(work.path(), ".Env.Local", "KEY=sk-mixed");
+    write(work.path(), ".ENV.EXAMPLE", "KEY=example");
+    std::os::unix::fs::symlink(work.path().join(".ENV"), work.path().join("CLAUDE.md")).unwrap();
+    std::fs::create_dir_all(work.path().join(".claude")).unwrap();
+    std::os::unix::fs::symlink(
+        work.path().join(".Env.Local"),
+        work.path().join(".claude/CLAUDE.md"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        work.path().join(".ENV.EXAMPLE"),
+        work.path().join("CLAUDE.local.md"),
+    )
+    .unwrap();
+
+    let loaded = load_context(home.path(), work.path(), None, InstructionFiles::default());
+    let text = context_text(&loaded);
+    assert!(
+        !text.contains("sk-upper") && !text.contains("sk-mixed"),
+        "{text}"
+    );
+    assert!(text.contains("KEY=example"), "{text}");
+    let skipped: Vec<_> = loaded.skipped.iter().map(|(p, _)| p.clone()).collect();
+    assert_eq!(
+        skipped,
+        [
+            work.path().join("CLAUDE.md"),
+            work.path().join(".claude/CLAUDE.md")
+        ]
+    );
+    assert!(
+        loaded
+            .skipped
+            .iter()
+            .all(|(_, why)| why.contains("may hold secrets")),
+        "{:?}",
+        loaded.skipped
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_instruction_file_linking_to_a_secret_whose_name_is_not_utf8_is_not_read() {
+    use std::os::unix::ffi::OsStrExt;
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let secret = work.path().join(std::ffi::OsStr::from_bytes(b".env.\xff"));
+    std::fs::write(&secret, "KEY=sk-nonutf8").unwrap();
+    std::os::unix::fs::symlink(&secret, work.path().join("CLAUDE.md")).unwrap();
+
+    let loaded = load_context(home.path(), work.path(), None, InstructionFiles::default());
+
+    assert!(!context_text(&loaded).contains("sk-nonutf8"));
+    assert_eq!(loaded.skipped.len(), 1, "{:?}", loaded.skipped);
+    assert!(
+        loaded.skipped[0].1.contains("may hold secrets"),
+        "{:?}",
+        loaded.skipped
+    );
+}
+
+#[test]
 fn a_file_linked_under_two_names_is_read_once() {
     let home = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();

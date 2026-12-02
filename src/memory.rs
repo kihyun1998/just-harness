@@ -459,16 +459,13 @@ pub fn load_context(
     loaded
 }
 
-/// The file at `path`, with its real path, when it resolves inside `dir`
-/// to a file not named `.env` and is at most [`MAX_FILE_BYTES`]; otherwise why not.
 fn read_confined(path: &Path, dir: &Path) -> Result<(PathBuf, String), String> {
     let real = path.canonicalize().map_err(|e| e.to_string())?;
     let dir = dir.canonicalize().map_err(|e| e.to_string())?;
     if !real.starts_with(&dir) {
         return Err(format!("it leads outside {}", dir.display()));
     }
-    let name = real.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if (name == ".env" || name.starts_with(".env.")) && name != ".env.example" {
+    if crate::tools::is_secret_file(&real) {
         return Err("`.env` files may hold secrets".into());
     }
     let size = std::fs::metadata(&real).map_err(|e| e.to_string())?.len();

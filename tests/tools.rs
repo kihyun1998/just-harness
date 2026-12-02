@@ -792,6 +792,148 @@ async fn read_and_edit_refuse_env_files_but_not_the_example() {
     assert_eq!(example, "     1\tANTHROPIC_API_KEY=");
 }
 
+#[tokio::test]
+async fn file_tools_refuse_env_files_whatever_the_case_of_the_name() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), ".ENV", "ANTHROPIC_API_KEY=sk-ant-secret\n");
+    write(dir.path(), "app/.Env.Local", "TOKEN=t\n");
+    write(dir.path(), "docs/.ENV.Example", "ANTHROPIC_API_KEY=\n");
+
+    for path in [".ENV", "app/.Env.Local"] {
+        let (out, err) = call(dir.path(), "read_file", json!({ "path": path })).await;
+        assert!(err && out.contains("may hold secrets"), "{path}: {out}");
+        assert!(!out.contains("sk-ant-secret"), "{path}: {out}");
+    }
+    let (edit, edit_err) = call(
+        dir.path(),
+        "edit_file",
+        json!({ "path": ".ENV", "old_string": "sk-ant-secret", "new_string": "x" }),
+    )
+    .await;
+    let (written, write_err) = call(
+        dir.path(),
+        "write_file",
+        json!({ "path": "app/.eNv", "content": "KEY=new\n" }),
+    )
+    .await;
+    let (example, example_err) = call(
+        dir.path(),
+        "read_file",
+        json!({ "path": "docs/.ENV.Example" }),
+    )
+    .await;
+
+    assert!(edit_err && edit.contains("may hold secrets"), "{edit}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".ENV")).unwrap(),
+        "ANTHROPIC_API_KEY=sk-ant-secret\n"
+    );
+    assert!(
+        write_err && written.contains("may hold secrets"),
+        "{written}"
+    );
+    assert!(!dir.path().join("app/.eNv").exists());
+    assert!(!example_err, "{example}");
+    assert_eq!(example, "     1\tANTHROPIC_API_KEY=");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn file_tools_refuse_an_env_file_whose_name_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let secret = dir.path().join(std::ffi::OsStr::from_bytes(b".env.\xff"));
+    let other = dir
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"notes\xff.txt"));
+    std::fs::write(&secret, "KEY=sk-nonutf8\n").unwrap();
+    std::fs::write(&other, "plain\n").unwrap();
+    std::os::unix::fs::symlink(&secret, dir.path().join("settings.txt")).unwrap();
+    std::os::unix::fs::symlink(&other, dir.path().join("notes.txt")).unwrap();
+
+    let (read, read_err) = call(dir.path(), "read_file", json!({ "path": "settings.txt" })).await;
+    let (edit, edit_err) = call(
+        dir.path(),
+        "edit_file",
+        json!({ "path": "settings.txt", "old_string": "sk-nonutf8", "new_string": "x" }),
+    )
+    .await;
+    let (notes, notes_err) = call(dir.path(), "read_file", json!({ "path": "notes.txt" })).await;
+
+    assert!(read_err && read.contains("may hold secrets"), "{read}");
+    assert!(!read.contains("sk-nonutf8"), "{read}");
+    assert!(edit_err && edit.contains("may hold secrets"), "{edit}");
+    assert_eq!(
+        std::fs::read_to_string(&secret).unwrap(),
+        "KEY=sk-nonutf8\n"
+    );
+    assert!(!notes_err, "{notes}");
+    assert_eq!(notes, "     1\tplain");
+}
+
+#[tokio::test]
+async fn search_refuses_an_env_file_given_as_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), ".env", "ANTHROPIC_API_KEY=sk-ant-secret\n");
+    write(
+        dir.path(),
+        "app/.ENV.local",
+        "ANTHROPIC_API_KEY=sk-ant-local\n",
+    );
+    write(dir.path(), ".env.example", "ANTHROPIC_API_KEY=\n");
+    std::os::unix::fs::symlink(dir.path().join(".env"), dir.path().join("settings.txt")).unwrap();
+
+    for path in [".env", "./.env", "app/.ENV.local", "settings.txt"] {
+        let (out, err) = call(
+            dir.path(),
+            "search",
+            json!({ "pattern": "KEY", "path": path }),
+        )
+        .await;
+        assert!(err && out.contains("may hold secrets"), "{path}: {out}");
+        assert!(!out.contains("sk-ant"), "{path}: {out}");
+    }
+    let (example, example_err) = call(
+        dir.path(),
+        "search",
+        json!({ "pattern": "KEY", "path": ".env.example" }),
+    )
+    .await;
+    let (app, app_err) = call(
+        dir.path(),
+        "search",
+        json!({ "pattern": "KEY", "path": "app" }),
+    )
+    .await;
+
+    assert!(!example_err, "{example}");
+    assert_eq!(example, ".env.example:1:ANTHROPIC_API_KEY=");
+    assert!(!app_err, "{app}");
+    assert_eq!(
+        app,
+        "no matches (hidden files and paths in .gitignore are not searched)"
+    );
+}
+
+#[tokio::test]
+async fn a_folder_search_leaves_out_env_files_that_an_ignore_file_lets_in() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), ".gitignore", "!.env*\n");
+    write(dir.path(), "sub/.ignore", "!.ENV\n");
+    write(dir.path(), ".env", "ANTHROPIC_API_KEY=sk-ant-secret\n");
+    write(dir.path(), "sub/.env.local", "LOCAL_API_KEY=sk-local\n");
+    write(dir.path(), "sub/.ENV", "UPPER_API_KEY=sk-upper\n");
+    write(dir.path(), "src/a.rs", "const API_KEY: &str = \"\";\n");
+
+    let (lines, lines_err) = call(dir.path(), "search", json!({ "pattern": "API_KEY" })).await;
+    let (names, names_err) = call(dir.path(), "search", json!({ "glob": "*" })).await;
+
+    assert!(!lines_err, "{lines}");
+    assert_eq!(lines, "src/a.rs:1:const API_KEY: &str = \"\";");
+    assert!(!names_err, "{names}");
+    assert_eq!(names, "src/a.rs");
+}
+
 /// Denies every call and records which tools it was asked about.
 struct DenyAll(Vec<String>);
 

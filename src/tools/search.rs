@@ -4,7 +4,7 @@ use globset::{GlobBuilder, GlobMatcher};
 use regex::Regex;
 use serde_json::{Value, json};
 
-use super::{Tool, ToolContext, ToolFuture, ToolOutput};
+use super::{Tool, ToolContext, ToolFuture, ToolOutput, is_secret_file};
 use crate::api;
 
 /// The most result lines one search returns.
@@ -57,14 +57,18 @@ fn search(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
     if pattern.is_none() && glob.is_none() {
         return Err("give `pattern` or `glob`, or both".into());
     }
-    let base = ctx.resolve(arg("path").unwrap_or("."))?;
+    let path = arg("path").unwrap_or(".");
+    let base = ctx.resolve(path)?;
+    if base.is_file() {
+        ctx.resolve_file(path)?;
+    }
 
     let mut walker = ignore::WalkBuilder::new(&base);
     walker.require_git(false).sort_by_file_path(Path::cmp);
     let mut results = Vec::new();
     for entry in walker.build() {
         let Ok(entry) = entry else { continue };
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
+        if !entry.file_type().is_some_and(|t| t.is_file()) || is_secret_file(entry.path()) {
             continue;
         }
         let relative = ctx.display(entry.path());

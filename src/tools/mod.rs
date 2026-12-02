@@ -87,6 +87,18 @@ pub trait Tool: Send + Sync {
     }
 }
 
+/// Whether the last part of `path` is `.env` or `.env.*` other than
+/// `.env.example`, in any case of its letters. A name that is not UTF-8 is
+/// compared byte for byte. Another name for the same file, such as an 8.3
+/// short name on a Windows drive, is not caught.
+pub fn is_secret_file(path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let name = name.as_encoded_bytes().to_ascii_lowercase();
+    (name == b".env" || name.starts_with(b".env.")) && name != b".env.example"
+}
+
 /// The working folder. Paths given to file tools resolve against it and may
 /// not leave it, except into a folder [`allow`](Self::allow)ed besides it.
 #[derive(Debug, Clone)]
@@ -165,12 +177,10 @@ impl ToolContext {
     }
 
     /// [`resolve`](Self::resolve) for a file tool that reads or writes the
-    /// file's contents: also refuses `.env` and `.env.*` other than
-    /// `.env.example`.
+    /// file's contents: also refuses what [`is_secret_file`] names.
     pub fn resolve_file(&self, path: &str) -> Result<PathBuf, String> {
         let resolved = self.resolve(path)?;
-        let name = resolved.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if (name == ".env" || name.starts_with(".env.")) && name != ".env.example" {
+        if is_secret_file(&resolved) {
             return Err(format!("{path}: refused, `.env` files may hold secrets"));
         }
         Ok(resolved)
