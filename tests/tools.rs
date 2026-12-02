@@ -264,6 +264,29 @@ async fn shell_kills_the_whole_command_at_its_timeout() {
 }
 
 #[tokio::test]
+async fn shell_timeout_leaves_processes_outside_the_command_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bystander = std::process::Command::new("sleep")
+        .arg("40.25")
+        .spawn()
+        .unwrap();
+
+    let (out, err) = call(
+        dir.path(),
+        "shell",
+        json!({ "command": "sleep 39.25", "timeout_secs": 1 }),
+    )
+    .await;
+
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let survived = bystander.try_wait().unwrap().is_none();
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+    assert!(err && out.contains("timed out after 1 s"), "{out}");
+    assert!(survived, "a process outside the command's group was killed");
+}
+
+#[tokio::test]
 async fn shell_keeps_the_end_of_long_output_and_says_so() {
     let dir = tempfile::tempdir().unwrap();
 
@@ -423,20 +446,22 @@ async fn shell_returns_when_the_command_exits_even_if_a_background_job_holds_its
     let (out, err) = call(
         dir.path(),
         "shell",
-        json!({ "command": "sleep 3.75 & echo started", "timeout_secs": 10 }),
+        json!({ "command": "sleep 3.75 & echo $!", "timeout_secs": 10 }),
     )
     .await;
 
+    let took = started.elapsed();
+    let job = out
+        .strip_prefix("exit code: 0\n--- stdout ---\n")
+        .and_then(|pid| pid.parse::<u32>().ok());
+    if let Some(job) = job {
+        let _ = std::process::Command::new("kill")
+            .arg(job.to_string())
+            .status();
+    }
     assert!(!err, "{out}");
-    assert_eq!(out, "exit code: 0\n--- stdout ---\nstarted");
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
-        "took {:?}",
-        started.elapsed()
-    );
-    let _ = std::process::Command::new("pkill")
-        .args(["-f", "sleep 3.75"])
-        .status();
+    assert!(job.is_some(), "expected the background job's pid: {out}");
+    assert!(took < std::time::Duration::from_secs(2), "took {took:?}");
 }
 
 #[tokio::test]

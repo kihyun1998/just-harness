@@ -214,12 +214,14 @@ impl Drop for KillGroupOnDrop {
     }
 }
 
-/// Sends SIGKILL to the process group `pid` leads.
 fn kill_group(pid: u32) {
-    let _ = std::process::Command::new("kill")
-        .arg("-KILL")
-        .arg(format!("-{pid}"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    if let Ok(group) = libc::pid_t::try_from(pid)
+        && group > 1
+    {
+        // SAFETY: killpg takes two integers and touches no memory of ours;
+        // POSIX leaves a group of 0 or 1 undefined, which the check above rules out.
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
+    }
 }

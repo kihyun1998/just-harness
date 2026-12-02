@@ -793,6 +793,7 @@ dependencies = [
  "globset",
  "ignore",
  "image",
+ "libc",
  "regex",
  "reqwest",
  "serde",
