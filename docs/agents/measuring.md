@@ -42,6 +42,19 @@ cd /tmp/x/project
   /path/to/target/debug/just-harness
 ```
 
+## On Windows
+
+The crate builds only on Unix. Build and test in WSL against the Windows checkout, with the build output in WSL's own filesystem:
+
+```sh
+wsl.exe -d Ubuntu -- bash -lc '. ~/.cargo/env; cd /mnt/c/<checkout> && CARGO_TARGET_DIR=$HOME/<dir> cargo test'
+```
+
+- From Git Bash, set `MSYS_NO_PATHCONV=1` for a `wsl.exe` command that carries a `/mnt/...` path as an argument; without it the path is rewritten to a Windows one.
+- A build whose target folder is under `/mnt/c` is slow: review copies built there took up to 33 minutes on 2026-12-02.
+- `/mnt/c` ignores case and keeps 8.3 short names, so a test that depends on either behaves differently there and under `/tmp`.
+- A checkout from before #29's fix kills every process of the WSL user when a shell-timeout test runs.
+
 ## Traps met
 
 - **Lines typed ahead are dropped.** The approval prompt discards what arrived before it (`docs/map/agent-loop.md`), and the first start can take seconds on a slow disk. Pause about 4 seconds before an answer such as `y`.
