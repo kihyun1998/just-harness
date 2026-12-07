@@ -54,7 +54,7 @@ The exits, none of which says why it was too long, since the error's token count
 - **Nothing to summarize.** Only carried messages, or none, are left. They are dropped from the history (the `drop` clears the copies, [sessions](sessions.md)), the requests switch to this build's prompt as after a compaction, the REPL says so, and the next line reads the files again.
 - **Compaction failed or was cancelled.** Said, with whether the line was sent.
 
-Checked against the same fake API on 2026-11-05: a conversation growing past the limit, a summary request refused until halved, a new session with only a huge instruction file or with a line too large by itself, a reply pushing one exchange over the limit (last resort, and the next lines went through), a refusal after a `read_file`, and a summary request answered with another 400 reaching the last resort, each as above, and `--continue` after a compaction sent what was sent. `main.rs` has no automated test of this (#18).
+Checked against the same fake API on 2026-11-05: a conversation growing past the limit, a summary request refused until halved, a new session with only a huge instruction file or with a line too large by itself, a reply pushing one exchange over the limit (last resort, and the next lines went through), a refusal after a `read_file`, and a summary request answered with another 400 reaching the last resort, each as above, and `--continue` after a compaction sent what was sent. `tests/repl.rs` covers each exit: the line sent again once, still too long after a compaction, a refusal after a tool ran, nothing to summarize, and a compaction that failed, there with every summary request refused down to the last resort; also a summary request left with its oldest messages out, and the last resort reached and answered.
 
 ## Putting recent files back
 
@@ -74,7 +74,7 @@ The session file keeps every original message and adds `{"type":"compact","summa
 
 The summary streams to the terminal like a reply, followed by `[compacted into a summary of N bytes]` and the request's token line. After a compaction the requests switch to this build's system prompt and tool definitions, which are recorded again ([sessions](sessions.md)); the summary request itself still carries the session's recorded ones, so it reads the cache. The REPL then forgets the last cached request whatever the outcome: after a compaction the prompt starts over, and after a failed one the next request does not extend the summary request, so comparing against it would report a changed prefix that did not change. Ctrl-C during the summary request cancels it and the line typed, and nothing is recorded.
 
-Checked on 2026-10-29 against a local fake API: a summary request answered with a tool call kept the conversation and wrote no record; after a turn reporting a 95,000-token prompt, the next line first sent the summary request, whose messages began with the previous request's and whose tools, system, cache markers, model and `max_tokens` were identical; the turn's request then held the summary message and the new line; `--continue` afterwards sent the same two messages first. A summary request answered with a 400 left the conversation whole and wrote no `compact` record. The REPL side is `compact` in `src/main.rs`, which has no automated test (#18).
+Checked on 2026-10-29 against a local fake API: a summary request answered with a tool call kept the conversation and wrote no record; after a turn reporting a 95,000-token prompt, the next line first sent the summary request, whose messages began with the previous request's and whose tools, system, cache markers, model and `max_tokens` were identical; the turn's request then held the summary message and the new line; `--continue` afterwards sent the same two messages first. A summary request answered with a 400 left the conversation whole and wrote no `compact` record. The REPL side is `compact` in `src/main.rs`; `tests/repl.rs` covers the summary request, what follows it and `--continue` after it (`a_big_turn_is_compacted_before_the_next_line`), a failed summary, a summary request answered with a tool call, and Ctrl-C during one.
 
 Checked on 2026-11-05 against a local fake API, running the binary:
 - **Refill:** with every request reporting 95,000 input tokens, three lines started a summary request, the next printed the error, and the one after neither; a 1,000-token turn then re-armed it, and the next large turn compacted again.
@@ -82,9 +82,10 @@ Checked on 2026-11-05 against a local fake API, running the binary:
 - **Failed summary:** a 400 on every summary request gave three requests and the error, and so did a reply stopping at a tool call.
 - **Put back:** after reading `a.txt`, `b.txt`, `CLAUDE.md` and a refused `.env`, the request after a compaction held the summary, the project context, `<recent-files>`, then the line; `--continue` sent those messages unchanged, and a compaction after that resume put back `b.txt` then `a.txt` and neither `CLAUDE.md` nor `.env`.
 - **No compaction:** a session whose only turn was dropped, resumed with an empty history, sent the line with no `<recent-files>`.
-
 - **An edit:** an approved `edit_file` that created `new.txt` came back in `<recent-files>` after a compaction; an edit stopped at the prompt did not.
 - **A write** (2026-12-02): files an approved `write_file` overwrote and created came back in `<recent-files>` after a compaction ([agent-loop](agent-loop.md)).
+
+`tests/repl.rs` repeats the refill with its re-arming, the long turns, the failed summary both ways and a put-back of one read file.
 
 ## Known holes
 

@@ -1,6 +1,6 @@
 # Measuring without paid calls
 
-Claude Code's behaviour is the target (`docs/agents/thegraph.md`), and its docs do not cover everything: #17 found that every resume re-reads the instruction files, where the docs describe only `/cd`. The installed `claude` can be measured for free by pointing it at a local fake API. The same fake API drives this harness's REPL, which has no automated test yet (#18).
+Claude Code's behaviour is the target (`docs/agents/thegraph.md`), and its docs do not cover everything: #17 found that every resume re-reads the instruction files, where the docs describe only `/cd`. The installed `claude` can be measured for free by pointing it at a local fake API. The same fake API drives this harness's REPL, by hand and in `tests/repl.rs` (#18).
 
 ## Rules
 
@@ -11,7 +11,7 @@ Claude Code's behaviour is the target (`docs/agents/thegraph.md`), and its docs 
 
 ## The fake API
 
-`examples/fake_api.py` logs every request and answers by the last user line. Its docstring lists the words it reacts to. The flags are `--port`, `--log`, `--limit` (refuse past that many bytes of messages, as "prompt is too long"), `--report-tokens`, `--refuse-block <message>` (a 400 for any request holding an image or document block) and `--refuse-summary-with-results`.
+`examples/fake_api.py` logs every request and answers by the last user line. Its docstring lists the words it reacts to, and says how it serves requests and what it prints once listening. It needs Python 3.7 or later, for `ThreadingHTTPServer`. The flags are `--port` (18765 by default), `--log`, `--limit` (refuse past that many bytes of messages, as "prompt is too long"), `--report-tokens`, `--refuse-block <message>` (a 400 for any request holding an image or document block) and `--refuse-summary-with-results`.
 
 ```sh
 python3 examples/fake_api.py --port 18765 --log /tmp/x/requests.jsonl --limit 30000 &
@@ -42,6 +42,8 @@ cd /tmp/x/project
   /path/to/target/debug/just-harness
 ```
 
+`tests/repl.rs` does the same from `cargo test`: it starts the fake API on port 0 and the built binary with `HOME` and the working folder in a scratch folder, and waits for the `> ` prompt and `allow? ` instead of sleeping. It needs `python3`, and fails saying so where it is missing.
+
 ## On Windows
 
 The crate builds only on Unix. Build and test in WSL against the Windows checkout, with the build output in WSL's own filesystem:
@@ -57,7 +59,7 @@ wsl.exe -d Ubuntu -- bash -lc '. ~/.cargo/env; cd /mnt/c/<checkout> && CARGO_TAR
 
 ## Traps met
 
-- **Lines typed ahead are dropped.** The approval prompt discards what arrived before it (`docs/map/agent-loop.md`), and the first start can take seconds on a slow disk. Pause about 4 seconds before an answer such as `y`.
+- **Lines typed ahead are dropped.** The approval prompt discards what arrived before it (`docs/map/agent-loop.md`), and the first start can take seconds on a slow disk. Driving by hand, pause about 4 seconds before an answer such as `y`; a program can wait for `allow? ` instead, which is printed after the drop.
 - **zsh does not split `$FLAGS`.** `"$BIN" $FLAGS` with `--resume <path>` passes one argument and fails with the usage line.
 - **`timeout` is not on macOS.** `timeout 110 cargo build 2>&1 | grep ...` prints nothing and looks like a clean build.
 - **Mutation runs rebuild the binary.** `cargo test` builds `target/debug/just-harness` too, so do not drive the REPL while a mutation is applied.

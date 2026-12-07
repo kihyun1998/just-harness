@@ -16,17 +16,34 @@ What comes back depends on the last user line that is not a carried message:
   overflow    in any user message: every request refused as too long
   sumfail     a later summary request gets a 400
   sumtool     a later summary request gets a tool call
+  mid         85,000 input tokens reported for the turn
+  ctrl        a reply holding control and invisible format characters
+  hold        no reply until the client closes the connection, then
+              "released" printed
+  sumhold     the same for a later summary request
 
-Anything else gets "ok", and a summary request gets a summary.
+mid, ctrl and hold count only as whole words. Anything else gets "ok", and a
+summary request gets a summary.
+
+Requests are served at the same time, each on a thread of its own. Once
+listening, it prints "listening on 127.0.0.1:<port>", with the port the OS
+chose when given --port 0.
 """
 
 import argparse
 import json
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import select
+import socket
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SUMMARY_REQUEST = "The conversation is about"
 CARRIED = ("<", "[Image:")
 SUMMARY = "<summary>SUMMARY OF WORK</summary>"
+CONTROL_TEXT = (
+    "red \x1b[31mtext\x1b[0m, bell \x07, \u202eright-to-left\u202c, "
+    "zero\u200bwidth, tab\tand newline\nend"
+)
 
 
 def texts(message):
@@ -109,6 +126,7 @@ def tool_reply(call_id, name, tool_input, input_tokens):
 class Handler(BaseHTTPRequestHandler):
     args = None
     calls = 0
+    lock = threading.Lock()
 
     def log_message(self, *_):
         pass
@@ -126,6 +144,17 @@ class Handler(BaseHTTPRequestHandler):
             "error": {"type": "invalid_request_error", "message": message},
         }
         self.send(400, "application/json", json.dumps(body).encode())
+
+    def hold(self):
+        self.close_connection = True
+        while True:
+            select.select([self.connection], [], [])
+            try:
+                if not self.connection.recv(1, socket.MSG_PEEK):
+                    break
+            except OSError:
+                break
+        print("released", flush=True)
 
     def do_POST(self):
         raw = self.rfile.read(int(self.headers["content-length"]))
@@ -146,7 +175,9 @@ class Handler(BaseHTTPRequestHandler):
         )
         too_long = overflow or (self.args.limit and size > self.args.limit)
 
-        with open(self.args.log, "a") as log:
+        words = line.split()
+
+        with Handler.lock, open(self.args.log, "a") as log:
             record = {"path": self.path, "size": size, "over": bool(too_long)}
             log.write(json.dumps({**record, "body": body}) + "\n")
 
@@ -167,10 +198,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.refuse("thinking blocks cannot be modified")
         if is_summary and "sumfail" in line:
             return self.refuse("fake refusal")
+        if (is_summary and "sumhold" in line) or (not is_summary and "hold" in words):
+            return self.hold()
 
-        Handler.calls += 1
-        call_id = f"toolu_{Handler.calls}"
+        with Handler.lock:
+            Handler.calls += 1
+            call_id = f"toolu_{Handler.calls}"
         tokens = 95_000 if "big" in line else 1_000
+        if "mid" in words:
+            tokens = 85_000
         if "long" in line:
             tokens = 95_000 if answered else 30_000
 
@@ -191,6 +227,8 @@ class Handler(BaseHTTPRequestHandler):
             path = line.split("write ", 1)[1].split()[0]
             tool_input = {"path": path, "content": "written\n"}
             reply = tool_reply(call_id, "write_file", tool_input, tokens)
+        elif "ctrl" in words:
+            reply = text_reply(CONTROL_TEXT, tokens)
         elif line.endswith("huge"):
             reply = text_reply("Z" * 40_000, tokens)
         else:
@@ -221,7 +259,9 @@ def main():
         help="answer a summary request holding a tool result with another 400",
     )
     Handler.args = parser.parse_args()
-    HTTPServer(("127.0.0.1", Handler.args.port), Handler).serve_forever()
+    server = ThreadingHTTPServer(("127.0.0.1", Handler.args.port), Handler)
+    print(f"listening on 127.0.0.1:{server.server_address[1]}", flush=True)
+    server.serve_forever()
 
 
 if __name__ == "__main__":

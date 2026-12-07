@@ -40,7 +40,7 @@ The trap: what `clear_before` produces is part of the file format. A build that 
 
 The REPL prints `[cleared N old tool result(s), B bytes, and T thinking block(s) after them]` and forgets the last cached request, so the next request's smaller cache read is not reported as the prefix changing.
 
-Checked on 2026-10-29 against a local fake API: a turn reading a 60 KB file four times reported a 90,000-token prompt; the next turn cleared the first result (50,013 bytes) and 4 thinking blocks, kept the thinking before it and the 3 later results, and `--continue` afterwards sent the same messages byte for byte. A turn that failed after a 90,000-token request was followed by no clear; with the reset taken out, the same run cleared. `main.rs` has no automated test of this wiring.
+Checked on 2026-10-29 against a local fake API: a turn reading a 60 KB file four times reported a 90,000-token prompt; the next turn cleared the first result (50,013 bytes) and 4 thinking blocks, kept the thinking before it and the 3 later results, and `--continue` afterwards sent the same messages byte for byte. A turn that failed after a 90,000-token request was followed by no clear; with the reset taken out, the same run cleared. `old_tool_results_are_cleared_at_the_start_of_the_next_turn` in `tests/repl.rs` checks a clear and the `--continue` after it; the failed turn that is not counted is checked by hand only.
 
 ## Not built
 
