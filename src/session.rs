@@ -11,14 +11,16 @@
 //! `{"type":"cwd","cwd":<folder>}`, the working folder it runs in from there on,
 //! or `{"type":"context","files":[<ContextFile>]}`, the files the project
 //! context carries from there on, or `{"type":"block_removed",...RemovedBlock}`,
-//! a block taken out as [`replace_block`] does.
+//! a block taken out as [`replace_block`] does, or
+//! `{"type":"seen","path":<file>,"modified":<nanoseconds since the Unix epoch>,"hash":<n>}`,
+//! a file a tool saw ([`FileSeen`]), `hash` only when it saw all of it.
 
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,9 +29,10 @@ use crate::api::{BlockKind, ContentBlock, MessageParam, Role};
 use crate::clearing::{RemovedBlock, clear_before, replace_block};
 use crate::compaction::{TouchedFiles, compacted};
 use crate::memory::ContextFile;
+use crate::tools::FileSeen;
 
 /// The format version written to new files; files with a higher one are refused.
-pub const FORMAT_VERSION: u32 = 7;
+pub const FORMAT_VERSION: u32 = 8;
 
 /// The first line of a session file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,12 +175,43 @@ impl SessionLog {
         self.write_line(&line)
     }
 
+    /// Records that a tool saw a file ([`FileSeen`]). A path that is not
+    /// UTF-8, and a time more than about 292 years from 1970, are not
+    /// recorded.
+    pub fn record_seen(&mut self, seen: &FileSeen) -> std::io::Result<()> {
+        let (Some(path), Some(modified)) = (seen.path.to_str(), nanos_since_epoch(seen.modified))
+        else {
+            return Ok(());
+        };
+        let mut line = json!({ "type": "seen", "path": path, "modified": modified });
+        if let Some(hash) = seen.hash {
+            line["hash"] = json!(hash);
+        }
+        self.write_line(&line)
+    }
+
     /// Writes one line and syncs it to the disk.
     fn write_line(&mut self, line: &Value) -> std::io::Result<()> {
         let mut bytes = serde_json::to_vec(line)?;
         bytes.push(b'\n');
         self.file.write_all(&bytes)?;
         self.file.sync_data()
+    }
+}
+
+fn nanos_since_epoch(time: SystemTime) -> Option<i64> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_nanos()).ok(),
+        Err(before) => i64::try_from(before.duration().as_nanos()).ok().map(|n| -n),
+    }
+}
+
+fn time_of(nanos: i64) -> SystemTime {
+    let span = Duration::from_nanos(nanos.unsigned_abs());
+    if nanos < 0 {
+        UNIX_EPOCH - span
+    } else {
+        UNIX_EPOCH + span
     }
 }
 
@@ -223,6 +257,9 @@ pub struct Loaded {
     /// recorded since the session began or was last compacted, or a drop or a
     /// cut took out messages from before the record.
     pub context: Option<Vec<ContextFile>>,
+    /// The files the tools saw, from every `seen` record, oldest first; a
+    /// drop or a compaction takes none out.
+    pub seen: Vec<FileSeen>,
 }
 
 /// Reads a session file. The first line must be the session's meta, of this
@@ -243,6 +280,7 @@ fn read_session(path: &Path, file: impl Read) -> std::io::Result<Loaded> {
     let mut touched = TouchedFiles::default();
     let mut context = None;
     let mut context_at = 0;
+    let mut seen = Vec::new();
     for line in lines {
         let line = line?;
         if line.trim().is_empty() {
@@ -306,6 +344,14 @@ fn read_session(path: &Path, file: impl Read) -> std::io::Result<Loaded> {
                 }
                 None => skipped += 1,
             },
+            Some("seen") => match (record["path"].as_str(), record["modified"].as_i64()) {
+                (Some(path), Some(modified)) => seen.push(FileSeen {
+                    path: PathBuf::from(path),
+                    modified: time_of(modified),
+                    hash: record["hash"].as_u64(),
+                }),
+                _ => skipped += 1,
+            },
             _ => skipped += 1,
         }
     }
@@ -329,6 +375,7 @@ fn read_session(path: &Path, file: impl Read) -> std::io::Result<Loaded> {
         cwd: cwd.unwrap_or_else(|| meta.cwd.clone()),
         touched,
         context,
+        seen,
         meta,
     })
 }

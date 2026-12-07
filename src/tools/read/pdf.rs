@@ -111,6 +111,7 @@ async fn read_whole(
         blocks: vec![ContentBlock::text(text), document],
         after: None,
         is_error: false,
+        seen: None,
     })
 }
 
@@ -151,6 +152,7 @@ async fn read_pages(
         blocks,
         after: None,
         is_error: false,
+        seen: None,
     })
 }
 

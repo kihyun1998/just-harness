@@ -1,9 +1,12 @@
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::{Tool, ToolContext, ToolFuture, ToolOutput, opt_str_arg, str_arg, u64_arg};
+use super::{
+    FileSeen, Tool, ToolContext, ToolFuture, ToolOutput, content_hash, opt_str_arg, str_arg,
+    u64_arg,
+};
 use crate::api;
 
 mod image;
@@ -121,24 +124,41 @@ impl Tool for ReadFile {
 
 async fn read(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
     let path = ctx.resolve_file(str_arg(input, "path")?)?;
+    let seen = FileSeen::now(&path, None);
+    let shown = ctx.display(&path);
+    let (output, hash) = read_resolved(input, path, shown).await?;
+    Ok(output.with_seen(seen.map(|seen| FileSeen { hash, ..seen })))
+}
+
+async fn read_resolved(
+    input: &Value,
+    path: PathBuf,
+    shown: String,
+) -> Result<(ToolOutput, Option<u64>), String> {
     let offset = u64_arg(input, "offset")?.unwrap_or(1).max(1) as usize;
     let limit = u64_arg(input, "limit")?
         .map(|l| l.max(1) as usize)
         .unwrap_or(DEFAULT_READ_LIMIT);
-    let shown = ctx.display(&path);
     match file_kind(&path) {
         FileKind::Text => {}
-        FileKind::Image => return read_image(&path, &shown),
+        FileKind::Image => return Ok((read_image(&path, &shown)?, None)),
         FileKind::Notebook => return read_notebook(&path, &shown),
-        FileKind::Pdf => return pdf::read(&path, &shown, opt_str_arg(input, "pages")?).await,
+        FileKind::Pdf => {
+            let pages = opt_str_arg(input, "pages")?;
+            return Ok((pdf::read(&path, &shown, pages).await?, None));
+        }
         FileKind::Binary => return Err(binary_refusal(&path)),
     }
     let bytes = std::fs::read(&path).map_err(|e| format!("{shown}: {e}"))?;
     let text = String::from_utf8(bytes).map_err(|_| format!("{shown}: not UTF-8 text"))?;
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
+    let hash = content_hash(text.as_bytes());
     if total == 0 {
-        return Ok(ToolOutput::ok(format!("[{shown} is empty]")));
+        return Ok((
+            ToolOutput::ok(format!("[{shown} is empty]")),
+            (offset == 1).then_some(hash),
+        ));
     }
     if offset > total {
         return Err(format!(
@@ -166,7 +186,8 @@ async fn read(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
         };
         out.push(format!("[lines {offset}-{end} of {total}{more}]"));
     }
-    Ok(ToolOutput::ok(out.join("\n")))
+    let whole = offset == 1 && end == total;
+    Ok((ToolOutput::ok(out.join("\n")), whole.then_some(hash)))
 }
 
 fn binary_refusal(path: &Path) -> String {
@@ -207,10 +228,11 @@ fn read_image(path: &Path, shown: &str) -> Result<ToolOutput, String> {
         blocks: vec![prepared.block],
         after: prepared.note,
         is_error: false,
+        seen: None,
     })
 }
 
-fn read_notebook(path: &Path, shown: &str) -> Result<ToolOutput, String> {
+fn read_notebook(path: &Path, shown: &str) -> Result<(ToolOutput, Option<u64>), String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("{shown}: {e}"))?;
     if !meta.is_file() {
         return Err(format!(
@@ -225,12 +247,14 @@ fn read_notebook(path: &Path, shown: &str) -> Result<ToolOutput, String> {
     }
     let bytes = std::fs::read(path).map_err(|e| format!("{shown}: {e}"))?;
     let blocks = notebook::render(&bytes)?;
-    Ok(ToolOutput {
+    let output = ToolOutput {
         content: format!("[notebook {shown}]"),
         blocks,
         after: None,
         is_error: false,
-    })
+        seen: None,
+    };
+    Ok((output, Some(content_hash(&bytes))))
 }
 
 fn cut(line: &str) -> String {

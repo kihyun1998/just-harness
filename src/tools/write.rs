@@ -1,8 +1,8 @@
 use serde_json::{Value, json};
 
 use super::{
-    Tool, ToolContext, ToolFuture, ToolOutput, path_and_target, path_key, push_lines, str_arg,
-    write_whole,
+    FileKind, FileSeen, Tool, ToolContext, ToolFuture, ToolOutput, existing_text, file_kind,
+    modified_since_seen, path_and_target, path_key, push_lines, str_arg, write_whole,
 };
 use crate::api;
 
@@ -73,30 +73,27 @@ fn write(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
     let content = str_arg(input, "content")?;
     let shown = ctx.display(&path);
 
-    let existed = match std::fs::metadata(&path) {
-        Ok(meta) if !meta.is_file() => {
+    let existing = existing_text(&path, &shown, "write_file")?;
+    if let Some(existing) = &existing {
+        if ctx.last_seen(&path).is_none() && file_kind(&path) == FileKind::Notebook {
             return Err(format!(
-                "{shown}: not a regular file, so nothing was written"
+                "{shown}: a notebook that has not been read yet. Read it first before writing \
+                 to it."
             ));
         }
-        Ok(_) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(format!("{shown}: {e}")),
-    };
-    if existed {
-        let bytes = std::fs::read(&path).map_err(|e| format!("{shown}: {e}"))?;
-        if std::str::from_utf8(&bytes).is_err() {
-            return Err(format!(
-                "{shown}: not UTF-8 text, so nothing was written. write_file writes UTF-8 and \
-                 does not convert a file's encoding: change the file with `shell` in its own \
-                 encoding, or delete it first to replace it with UTF-8 text"
-            ));
+        if ctx.changed_since_seen(&path, existing.as_bytes()) {
+            return Err(modified_since_seen(&shown));
         }
     }
     write_whole(&path, content, &shown)?;
     Ok(ToolOutput::ok(format!(
         "{} {shown} ({} lines)",
-        if existed { "Overwrote" } else { "Created" },
+        if existing.is_some() {
+            "Overwrote"
+        } else {
+            "Created"
+        },
         content.lines().count()
-    )))
+    ))
+    .with_seen(FileSeen::now(&path, Some(content.as_bytes()))))
 }

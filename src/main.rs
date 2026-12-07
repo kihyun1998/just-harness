@@ -28,7 +28,7 @@ use just_harness::session::{
     FORMAT_VERSION, Prompt as SessionPrompt, SessionLog, SessionMeta, find_by_id, latest, new_id,
     now_secs, sessions_dir, sessions_root,
 };
-use just_harness::tools::{ToolContext, ToolOutput, builtin};
+use just_harness::tools::{FileSeen, ToolContext, ToolOutput, builtin};
 use serde_json::Value;
 
 const MODEL: &str = "claude-haiku-5-5";
@@ -75,6 +75,9 @@ impl Observer for Terminal<'_> {
     }
 
     fn on_tool_result(&mut self, _name: &str, output: &ToolOutput) {
+        if let Some(seen) = &output.seen {
+            self.log.record_seen(seen);
+        }
         let mark = if output.is_error { "error" } else { "ok" };
         println!("  -> {mark}: {}", one_line(&output.content, 160));
     }
@@ -460,6 +463,10 @@ impl Log {
         self.write(|file| file.record_block_removed(removed));
     }
 
+    fn record_seen(&mut self, seen: &FileSeen) {
+        self.write(|file| file.record_seen(seen));
+    }
+
     fn write(&mut self, op: impl FnOnce(&mut SessionLog) -> std::io::Result<()>) {
         if let Log::Pending { dir, meta, prompt } = self {
             *self = match SessionLog::create(dir, meta).and_then(|mut file| {
@@ -554,6 +561,7 @@ struct OpenedSession {
     touched: TouchedFiles,
     /// The files a resumed session's project context last carried, when recorded.
     context: Option<Vec<ContextFile>>,
+    seen: Vec<FileSeen>,
 }
 
 /// Opens the session `start` names, or a new one.
@@ -591,6 +599,7 @@ fn open_session(
                 moved_from: None,
                 touched: TouchedFiles::default(),
                 context: None,
+                seen: Vec::new(),
             });
         }
         Start::Continue => latest(root, &cwd_text)
@@ -660,6 +669,7 @@ fn open_session(
         moved_from,
         touched: loaded.touched,
         context: loaded.context,
+        seen: loaded.seen,
     })
 }
 
@@ -709,6 +719,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mut moved_from,
         mut touched,
         context: earlier_context,
+        seen,
     } = open_session(
         &args.start,
         &sessions_root(&home),
@@ -716,6 +727,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &cwd,
         &current,
     )?;
+    for file in &seen {
+        agent.context.record_seen(file);
+    }
     use_prompt(&mut agent, &prompt, &current);
     // Whether the next turn starts by carrying the instruction files and the
     // memory index: in a new session, and after a compaction.

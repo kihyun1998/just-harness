@@ -9,6 +9,7 @@ use just_harness::memory::ContextFile;
 use just_harness::session::{
     FORMAT_VERSION, Prompt, SessionLog, SessionMeta, find_by_id, latest, load, new_id, sessions_dir,
 };
+use just_harness::tools::FileSeen;
 use serde_json::json;
 
 fn meta(id: &str) -> SessionMeta {
@@ -640,6 +641,48 @@ fn the_folder_a_session_runs_in_is_its_meta_folder_until_a_move_is_recorded() {
 }
 
 #[test]
+fn the_files_seen_read_back_through_drops_and_compactions_with_their_exact_times_and_hashes() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::{Duration, UNIX_EPOCH};
+    let dir = tempfile::tempdir().unwrap();
+    let mut log = SessionLog::create(dir.path(), &meta("s1")).unwrap();
+    let recent = FileSeen {
+        path: "/work/project/a.txt".into(),
+        modified: UNIX_EPOCH + Duration::new(1_765_000_000, 123_456_789),
+        hash: Some(u64::MAX),
+    };
+    let old = FileSeen {
+        path: "/work/project/old.txt".into(),
+        modified: UNIX_EPOCH - Duration::new(86_400, 5),
+        hash: None,
+    };
+    let not_utf8 = FileSeen {
+        path: std::ffi::OsStr::from_bytes(b"/work/project/\xff.txt").into(),
+        modified: UNIX_EPOCH,
+        hash: Some(1),
+    };
+    log.append(&text(Role::User, "hi")).unwrap();
+    log.record_seen(&recent).unwrap();
+    log.record_seen(&not_utf8).unwrap();
+    log.drop_to(0).unwrap();
+    log.record_seen(&old).unwrap();
+    log.record_compact("summary").unwrap();
+
+    let loaded = load(log.path()).unwrap();
+    assert_eq!(loaded.seen, [recent, old]);
+    assert_eq!(loaded.skipped, 0);
+    assert_eq!(records_of_type(log.path(), "seen"), 2);
+}
+
+fn records_of_type(path: &Path, kind: &str) -> usize {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["type"] == kind)
+        .count()
+}
+
+#[test]
 fn a_sessions_folder_that_cannot_be_read_is_an_error_for_continue() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
@@ -916,7 +959,20 @@ fn a_file_of_the_format_before_removed_blocks_still_loads() {
     log.append(&text(Role::User, "hello")).unwrap();
 
     assert_eq!(load(log.path()).unwrap().history.len(), 1);
-    assert_eq!(FORMAT_VERSION, 7);
+    assert_eq!(FORMAT_VERSION, 8);
+}
+
+#[test]
+fn a_file_of_the_format_before_seen_records_still_loads_with_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut old = meta("s");
+    old.version = 7;
+    let mut log = SessionLog::create(dir.path(), &old).unwrap();
+    log.append(&text(Role::User, "hello")).unwrap();
+
+    let loaded = load(log.path()).unwrap();
+    assert_eq!(loaded.history.len(), 1);
+    assert_eq!(loaded.seen, []);
 }
 
 #[test]

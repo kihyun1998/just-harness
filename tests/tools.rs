@@ -9,25 +9,28 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use just_harness::agent::{Agent, AllowAll};
 use just_harness::api::Client;
-use just_harness::tools::{ToolContext, builtin};
+use just_harness::tools::{ToolContext, builtin, content_hash};
 use serde_json::{Value, json};
 use support::{FakeTransport, config, sent_body, text_reply, tool_reply, user};
 
 /// Runs `name` with `input` in `root` and returns the result's content and
 /// whether it was an error.
 async fn call(root: &Path, name: &str, input: Value) -> (String, bool) {
+    call_in(&ToolContext::new(root).unwrap(), name, input).await
+}
+
+async fn call_in(context: &ToolContext, name: &str, input: Value) -> (String, bool) {
     let transport = FakeTransport::new()
         .respond(
             200,
             vec![&tool_reply(&[("toolu_1", name, input)], "tool_use")],
         )
         .respond(200, vec![&text_reply("ok", "end_turn")]);
-    let context = ToolContext::new(root).unwrap();
     let agent = Agent::new(
         Client::with_transport(config(), &transport),
         "claude-haiku-5-5",
         builtin(),
-        context,
+        context.clone(),
     );
     agent
         .run_turn(&mut vec![user("go")], &mut (), &mut AllowAll)
@@ -44,6 +47,15 @@ fn write(root: &Path, path: &str, content: &str) {
     let path = root.join(path);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, content).unwrap();
+}
+
+fn age(root: &Path, path: &str) {
+    std::fs::File::options()
+        .write(true)
+        .open(root.join(path))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
 }
 
 #[tokio::test]
@@ -163,6 +175,427 @@ async fn edit_file_refuses_zero_or_several_matches_and_leaves_the_file_alone() {
         std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
         original
     );
+}
+
+#[tokio::test]
+async fn edit_file_names_replace_all_for_several_matches_and_replaces_every_one_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.rs", "let x = 1;\nlet y = 2;\nlet x = 1;\n");
+
+    let (many, many_err) = call(
+        dir.path(),
+        "edit_file",
+        json!({ "path": "a.rs", "old_string": "let x = 1;", "new_string": "let x = 3;" }),
+    )
+    .await;
+    let unchanged = std::fs::read_to_string(dir.path().join("a.rs")).unwrap();
+    let (all, all_err) = call(
+        dir.path(),
+        "edit_file",
+        json!({ "path": "a.rs", "old_string": "let x = 1;", "new_string": "let x = 3;", "replace_all": true }),
+    )
+    .await;
+
+    assert!(many_err && many.contains("`replace_all`"), "{many}");
+    assert_eq!(unchanged, "let x = 1;\nlet y = 2;\nlet x = 1;\n");
+    assert!(!all_err, "{all}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+        "let x = 3;\nlet y = 2;\nlet x = 3;\n"
+    );
+}
+
+#[tokio::test]
+async fn edit_file_refuses_an_old_string_equal_to_the_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.rs", "let x = 1;\n");
+    age(dir.path(), "a.rs");
+    let before = std::fs::metadata(dir.path().join("a.rs"))
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    let (out, err) = call(
+        dir.path(),
+        "edit_file",
+        json!({ "path": "a.rs", "old_string": "x = 1", "new_string": "x = 1" }),
+    )
+    .await;
+
+    assert!(err, "{out}");
+    assert_eq!(
+        out,
+        "a.rs: no changes to make: `old_string` and `new_string` are exactly the same"
+    );
+    let after = std::fs::metadata(dir.path().join("a.rs"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn edit_file_matches_straight_quotes_to_curly_ones_and_writes_the_files_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "both.txt",
+        "say \u{201C}hello\u{201D} and don\u{2019}t \u{2018}go\u{2019} now\n",
+    );
+    write(dir.path(), "double.txt", "a \u{201C}b\u{201D} c\n");
+    write(dir.path(), "single.txt", "x \u{2018}y\u{2019} z\n");
+    write(dir.path(), "start.txt", "\u{201C}a\u{201D} b\n");
+    write(dir.path(), "straight.txt", "it's \"x\"\n");
+    let edits = [
+        (
+            "both.txt",
+            "say \"hello\" and don't 'go' now",
+            "say \"bye\" and won't 'stay' (x) \"y\" it's",
+            "say \u{201C}bye\u{201D} and won\u{2019}t \u{2018}stay\u{2019} (x) \u{201C}y\u{201D} it\u{2019}s\n",
+        ),
+        (
+            "double.txt",
+            "a \"b\" c",
+            "a \"d\" it's 'e' \"f\"",
+            "a \u{201C}d\u{201D} it's 'e' \u{201C}f\u{201D}\n",
+        ),
+        (
+            "single.txt",
+            "x 'y' z",
+            "x 'w' \"v\" don't",
+            "x \u{2018}w\u{2019} \"v\" don\u{2019}t\n",
+        ),
+        ("start.txt", "\"a\" b", "\"c\" b", "\u{201C}c\u{201D} b\n"),
+        (
+            "straight.txt",
+            "it\u{2019}s \u{201C}x\u{201D}",
+            "it\u{2019}s \u{201C}y\u{201D} 'z'",
+            "it\u{2019}s \u{201C}y\u{201D} 'z'\n",
+        ),
+    ];
+
+    for (path, old, new, written) in edits {
+        let (out, err) = call(
+            dir.path(),
+            "edit_file",
+            json!({ "path": path, "old_string": old, "new_string": new }),
+        )
+        .await;
+
+        assert!(!err, "{path}: {out}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(path)).unwrap(),
+            written,
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn edit_file_with_an_empty_old_string_fills_a_file_of_only_whitespace() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "blank.py", " \n\t\n");
+
+    let (out, err) = call(
+        dir.path(),
+        "edit_file",
+        json!({ "path": "blank.py", "old_string": "", "new_string": "print(1)\n" }),
+    )
+    .await;
+
+    assert!(!err, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("blank.py")).unwrap(),
+        "print(1)\n"
+    );
+}
+
+#[tokio::test]
+async fn edit_file_refuses_a_folder_a_pipe_and_a_file_that_is_not_utf8_as_write_file_does() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("folder")).unwrap();
+    let status = std::process::Command::new("mkfifo")
+        .arg(dir.path().join("pipe.txt"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::write(dir.path().join("legacy.txt"), b"caf\xe9\n").unwrap();
+
+    for (path, old) in [
+        ("folder", ""),
+        ("folder", "x"),
+        ("pipe.txt", ""),
+        ("pipe.txt", "x"),
+    ] {
+        let (out, err) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            call(
+                dir.path(),
+                "edit_file",
+                json!({ "path": path, "old_string": old, "new_string": "new" }),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{path} with {old:?} blocked"));
+
+        assert!(err, "{path}: {out}");
+        assert_eq!(
+            out,
+            format!("{path}: not a regular file, so nothing was written")
+        );
+    }
+    let (out, err) = call(
+        dir.path(),
+        "edit_file",
+        json!({ "path": "legacy.txt", "old_string": "caf", "new_string": "tea" }),
+    )
+    .await;
+    assert!(err, "{out}");
+    assert_eq!(
+        out,
+        "legacy.txt: not UTF-8 text, so nothing was written. edit_file writes UTF-8 and does \
+         not convert a file's encoding: change the file with `shell` in its own encoding, or \
+         delete it first to replace it with UTF-8 text"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("legacy.txt")).unwrap(),
+        b"caf\xe9\n"
+    );
+}
+
+#[tokio::test]
+async fn edit_file_on_a_file_changed_since_it_was_read_applies_with_a_note_or_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.txt", "one\ntwo\n");
+    write(dir.path(), "b.txt", "a\na\n");
+    write(dir.path(), "unread.txt", "one\n");
+    let context = ToolContext::new(dir.path()).unwrap();
+    for path in ["a.txt", "b.txt"] {
+        age(dir.path(), path);
+        let (out, err) = call_in(&context, "read_file", json!({ "path": path })).await;
+        assert!(!err, "{out}");
+    }
+    write(dir.path(), "a.txt", "one\ntwo\nthree\n");
+    write(dir.path(), "b.txt", "a\na\nb\n");
+    age(dir.path(), "unread.txt");
+    write(dir.path(), "unread.txt", "one\ntwo\n");
+
+    let (gone, gone_err) = call_in(
+        &context,
+        "edit_file",
+        json!({ "path": "a.txt", "old_string": "four", "new_string": "4" }),
+    )
+    .await;
+    let (twice, twice_err) = call_in(
+        &context,
+        "edit_file",
+        json!({ "path": "b.txt", "old_string": "a", "new_string": "c" }),
+    )
+    .await;
+    let (one, one_err) = call_in(
+        &context,
+        "edit_file",
+        json!({ "path": "a.txt", "old_string": "three", "new_string": "3" }),
+    )
+    .await;
+    let (all, all_err) = call_in(
+        &context,
+        "edit_file",
+        json!({ "path": "b.txt", "old_string": "a", "new_string": "c", "replace_all": true }),
+    )
+    .await;
+    let (unread, unread_err) = call_in(
+        &context,
+        "edit_file",
+        json!({ "path": "unread.txt", "old_string": "two", "new_string": "2" }),
+    )
+    .await;
+
+    let modified = "modified since it was read, either by the user or by a linter. Read it \
+                    again before attempting to write it.";
+    let note = " (note: the file had been modified on disk since you last read it \u{2014} the \
+                edit applied cleanly, but the file contains other changes not in your context. \
+                Read it before edits that depend on surrounding content.)";
+    assert!(gone_err, "{gone}");
+    assert_eq!(gone, format!("a.txt: {modified}"));
+    assert!(twice_err, "{twice}");
+    assert_eq!(twice, format!("b.txt: {modified}"));
+    assert!(!one_err, "{one}");
+    assert_eq!(one, format!("Edited a.txt (1 lines -> 1 lines){note}"));
+    assert!(!all_err, "{all}");
+    assert!(all.ends_with(note), "{all}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "one\ntwo\n3\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "c\nc\nb\n"
+    );
+    assert!(!unread_err, "{unread}");
+    assert_eq!(unread, "Edited unread.txt (1 lines -> 1 lines)");
+}
+
+#[tokio::test]
+async fn a_files_own_edits_and_writes_count_as_reading_it() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.txt", "one\ntwo\n");
+    age(dir.path(), "a.txt");
+    let context = ToolContext::new(dir.path()).unwrap();
+    let (out, err) = call_in(&context, "read_file", json!({ "path": "a.txt" })).await;
+    assert!(!err, "{out}");
+
+    let (first, _) = call_in(
+        &context,
+        "edit_file",
+        json!({ "path": "a.txt", "old_string": "one", "new_string": "ONE" }),
+    )
+    .await;
+    let (second, second_err) = call_in(
+        &context,
+        "edit_file",
+        json!({ "path": "a.txt", "old_string": "two", "new_string": "TWO" }),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let (written, written_err) = call_in(
+        &context,
+        "write_file",
+        json!({ "path": "a.txt", "content": "new\n" }),
+    )
+    .await;
+    let (third, third_err) = call_in(
+        &context,
+        "edit_file",
+        json!({ "path": "a.txt", "old_string": "new", "new_string": "NEW" }),
+    )
+    .await;
+
+    assert_eq!(first, "Edited a.txt (1 lines -> 1 lines)");
+    assert!(!second_err, "{second}");
+    assert_eq!(second, "Edited a.txt (1 lines -> 1 lines)");
+    assert!(!written_err, "{written}");
+    assert!(!third_err, "{third}");
+    assert_eq!(third, "Edited a.txt (1 lines -> 1 lines)");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "NEW\n"
+    );
+}
+
+#[tokio::test]
+async fn a_file_rewritten_with_the_same_content_is_unchanged_after_a_whole_read_or_a_write_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let long: String = (1..=2001).map(|i| format!("{i}\n")).collect();
+    let notebook =
+        json!({ "cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5 }).to_string();
+    let files = [
+        ("whole.txt", "one\ntwo\n"),
+        ("limit.txt", "one\ntwo\n"),
+        ("first.txt", "one\ntwo\n"),
+        ("short.txt", "one\ntwo\n"),
+        ("part.txt", "one\ntwo\n"),
+        ("empty.txt", ""),
+        ("to-crlf.txt", "one\ntwo\n"),
+        ("to-lf.txt", "one\r\ntwo\r\n"),
+        ("long.txt", long.as_str()),
+        ("book.ipynb", notebook.as_str()),
+        ("filled.txt", " \n"),
+        ("edited.txt", "a\n"),
+    ];
+    for (path, content) in files {
+        write(dir.path(), path, content);
+        age(dir.path(), path);
+    }
+    let context = ToolContext::new(dir.path()).unwrap();
+    for (tool, input) in [
+        ("read_file", json!({ "path": "whole.txt" })),
+        ("read_file", json!({ "path": "limit.txt", "limit": 5 })),
+        ("read_file", json!({ "path": "first.txt", "offset": 1 })),
+        ("read_file", json!({ "path": "short.txt", "limit": 1 })),
+        ("read_file", json!({ "path": "part.txt", "offset": 2 })),
+        ("read_file", json!({ "path": "empty.txt", "limit": 5 })),
+        ("read_file", json!({ "path": "to-crlf.txt" })),
+        ("read_file", json!({ "path": "to-lf.txt" })),
+        ("read_file", json!({ "path": "long.txt" })),
+        ("read_file", json!({ "path": "book.ipynb" })),
+        (
+            "write_file",
+            json!({ "path": "own.txt", "content": "mine\n" }),
+        ),
+        (
+            "edit_file",
+            json!({ "path": "filled.txt", "old_string": "", "new_string": "f\n" }),
+        ),
+        (
+            "edit_file",
+            json!({ "path": "edited.txt", "old_string": "a", "new_string": "b" }),
+        ),
+    ] {
+        let (out, err) = call_in(&context, tool, input).await;
+        assert!(!err, "{out}");
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    for (path, content) in files {
+        let content = match path {
+            "filled.txt" => "f\n",
+            "edited.txt" => "b\n",
+            "to-crlf.txt" => "one\r\ntwo\r\n",
+            "to-lf.txt" => "one\ntwo\n",
+            _ => content,
+        };
+        write(dir.path(), path, content);
+    }
+    write(dir.path(), "own.txt", "mine\n");
+
+    let (edit, edit_err) = call_in(
+        &context,
+        "edit_file",
+        json!({ "path": "whole.txt", "old_string": "one", "new_string": "1" }),
+    )
+    .await;
+    assert!(!edit_err, "{edit}");
+    assert_eq!(edit, "Edited whole.txt (1 lines -> 1 lines)");
+    let mut refused = Vec::new();
+    for path in [
+        "limit.txt",
+        "first.txt",
+        "short.txt",
+        "part.txt",
+        "empty.txt",
+        "to-crlf.txt",
+        "to-lf.txt",
+        "long.txt",
+        "book.ipynb",
+        "own.txt",
+        "filled.txt",
+        "edited.txt",
+    ] {
+        let (out, err) = call_in(
+            &context,
+            "write_file",
+            json!({ "path": path, "content": "new\n" }),
+        )
+        .await;
+        if err {
+            assert!(
+                out.starts_with(&format!("{path}: modified since it was read")),
+                "{out}"
+            );
+            refused.push(path);
+        }
+    }
+    assert_eq!(refused, ["short.txt", "part.txt", "long.txt"]);
+}
+
+#[test]
+fn the_content_hash_is_fnv_1a_64() {
+    assert_eq!(content_hash(b""), 0xcbf2_9ce4_8422_2325);
+    assert_eq!(content_hash(b"a"), 0xaf63_dc4c_8601_ec8c);
+    assert_eq!(content_hash(b"foobar"), 0x8594_4171_f739_67e8);
+    assert_eq!(content_hash(b"a\r\nb\r\n"), content_hash(b"a\nb\n"));
+    assert_ne!(content_hash(b"a\rb"), content_hash(b"ab"));
+    assert_ne!(content_hash(b"a\rb"), content_hash(b"a\nb"));
 }
 
 #[tokio::test]
@@ -662,6 +1095,118 @@ async fn write_file_refuses_to_overwrite_a_file_that_is_not_utf8() {
 }
 
 #[tokio::test]
+async fn write_file_refuses_a_file_changed_since_it_was_read_whole_or_in_part() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "whole.txt", "one\ntwo\n");
+    write(dir.path(), "part.txt", "one\ntwo\n");
+    write(dir.path(), "kept.txt", "one\ntwo\n");
+    write(dir.path(), "unread.txt", "one\n");
+    let context = ToolContext::new(dir.path()).unwrap();
+    for (path, input) in [
+        ("whole.txt", json!({ "path": "whole.txt" })),
+        (
+            "part.txt",
+            json!({ "path": "part.txt", "offset": 2, "limit": 1 }),
+        ),
+        ("kept.txt", json!({ "path": "kept.txt", "limit": 1 })),
+    ] {
+        age(dir.path(), path);
+        let (out, err) = call_in(&context, "read_file", input).await;
+        assert!(!err, "{out}");
+    }
+    write(dir.path(), "whole.txt", "changed\n");
+    write(dir.path(), "part.txt", "changed\n");
+    age(dir.path(), "unread.txt");
+    write(dir.path(), "unread.txt", "changed\n");
+
+    for path in ["whole.txt", "part.txt"] {
+        let (out, err) = call_in(
+            &context,
+            "write_file",
+            json!({ "path": path, "content": "new\n" }),
+        )
+        .await;
+
+        assert!(err, "{path}: {out}");
+        assert_eq!(
+            out,
+            format!(
+                "{path}: modified since it was read, either by the user or by a linter. Read it \
+                 again before attempting to write it."
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(path)).unwrap(),
+            "changed\n"
+        );
+    }
+    for path in ["kept.txt", "unread.txt"] {
+        let (out, err) = call_in(
+            &context,
+            "write_file",
+            json!({ "path": path, "content": "new\n" }),
+        )
+        .await;
+
+        assert!(!err, "{path}: {out}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(path)).unwrap(),
+            "new\n"
+        );
+    }
+}
+
+#[tokio::test]
+async fn write_file_refuses_a_notebook_not_read_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let cells = json!({ "cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5 });
+    notebook(dir.path(), "a.ipynb", &cells);
+    notebook(dir.path(), "b.IPYNB", &cells);
+    let context = ToolContext::new(dir.path()).unwrap();
+    let content = cells.to_string();
+
+    let (unread, unread_err) = call_in(
+        &context,
+        "write_file",
+        json!({ "path": "a.ipynb", "content": content }),
+    )
+    .await;
+    let (upper, upper_err) = call_in(
+        &context,
+        "write_file",
+        json!({ "path": "b.IPYNB", "content": content }),
+    )
+    .await;
+    let (out, err) = call_in(&context, "read_file", json!({ "path": "a.ipynb" })).await;
+    assert!(!err, "{out}");
+    let (read, read_err) = call_in(
+        &context,
+        "write_file",
+        json!({ "path": "a.ipynb", "content": content }),
+    )
+    .await;
+    let (new, new_err) = call_in(
+        &context,
+        "write_file",
+        json!({ "path": "c.ipynb", "content": content }),
+    )
+    .await;
+
+    assert!(unread_err, "{unread}");
+    assert_eq!(
+        unread,
+        "a.ipynb: a notebook that has not been read yet. Read it first before writing to it."
+    );
+    assert!(upper_err, "{upper}");
+    assert!(!read_err, "{read}");
+    assert!(!new_err, "{new}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.ipynb")).unwrap(),
+        content
+    );
+}
+
+#[tokio::test]
 async fn write_file_refuses_a_folder_or_a_pipe_without_blocking() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("folder")).unwrap();
@@ -1070,6 +1615,42 @@ async fn approval_requests_show_the_command_or_the_edit_and_its_real_target() {
             "notes.txt".into()
         )
     );
+}
+
+#[tokio::test]
+async fn edit_file_approval_says_when_it_replaces_every_occurrence() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.txt", "x\nx\n");
+    let calls = [
+        (
+            "toolu_1",
+            "edit_file",
+            json!({ "path": "a.txt", "old_string": "x", "new_string": "y", "replace_all": true }),
+        ),
+        (
+            "toolu_2",
+            "edit_file",
+            json!({ "path": "a.txt", "old_string": "y", "new_string": "z", "replace_all": false }),
+        ),
+    ];
+    let transport = FakeTransport::new()
+        .respond(200, vec![&tool_reply(&calls, "tool_use")])
+        .respond(200, vec![&text_reply("ok", "end_turn")]);
+    let agent = Agent::new(
+        Client::with_transport(config(), &transport),
+        "claude-haiku-5-5",
+        builtin(),
+        ToolContext::new(dir.path()).unwrap(),
+    );
+    let mut approver = Recorder(Vec::new());
+
+    agent
+        .run_turn(&mut vec![user("go")], &mut (), &mut approver)
+        .await
+        .unwrap();
+
+    assert_eq!(approver.0[0].1, "a.txt\n(every occurrence)\n- x\n+ y");
+    assert_eq!(approver.0[1].1, "a.txt\n- y\n+ z");
 }
 
 #[tokio::test]

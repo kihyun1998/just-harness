@@ -1,9 +1,12 @@
 //! Tools the model can call, and the folder they work in.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use futures_util::FutureExt;
 use serde_json::Value;
@@ -33,6 +36,9 @@ pub struct ToolOutput {
     /// Text for the model that follows every result of the reply.
     pub after: Option<String>,
     pub is_error: bool,
+    /// The file the call read or wrote, as it was then; [`ToolSet::call`]
+    /// records it in the [`ToolContext`].
+    pub seen: Option<FileSeen>,
 }
 
 impl ToolOutput {
@@ -42,6 +48,7 @@ impl ToolOutput {
             blocks: Vec::new(),
             after: None,
             is_error: false,
+            seen: None,
         }
     }
 
@@ -51,7 +58,13 @@ impl ToolOutput {
             blocks: Vec::new(),
             after: None,
             is_error: true,
+            seen: None,
         }
+    }
+
+    /// This output, saying it read or wrote the file `seen`.
+    pub fn with_seen(self, seen: Option<FileSeen>) -> Self {
+        Self { seen, ..self }
     }
 
     /// This output as the `tool_result` answering the call `tool_use_id`.
@@ -99,12 +112,53 @@ pub fn is_secret_file(path: &Path) -> bool {
     (name == b".env" || name.starts_with(b".env.")) && name != b".env.example"
 }
 
+/// A file as a tool last saw it: read by `read_file`, or written by
+/// `edit_file` or `write_file`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSeen {
+    /// The file, resolved.
+    pub path: PathBuf,
+    /// Its modification time then.
+    pub modified: SystemTime,
+    /// The [`content_hash`] of the whole file, when the tool saw all of it.
+    pub hash: Option<u64>,
+}
+
+impl FileSeen {
+    /// The file at `path` with its modification time now, and the hash of
+    /// `content` when it is the whole file; `None` when the modification time
+    /// cannot be read.
+    pub fn now(path: &Path, content: Option<&[u8]>) -> Option<Self> {
+        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            modified,
+            hash: content.map(content_hash),
+        })
+    }
+}
+
+/// The 64-bit FNV-1a hash of `bytes` with each `\r\n` taken as `\n`, the
+/// same in every build.
+pub fn content_hash(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .enumerate()
+        .filter(|&(i, &byte)| !(byte == b'\r' && bytes.get(i + 1) == Some(&b'\n')))
+        .fold(0xcbf2_9ce4_8422_2325, |hash, (_, &byte)| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+}
+
 /// The working folder. Paths given to file tools resolve against it and may
 /// not leave it, except into a folder [`allow`](Self::allow)ed besides it.
+/// It also holds the files the tools have seen ([`FileSeen`]), which its
+/// clones share.
 #[derive(Debug, Clone)]
 pub struct ToolContext {
     root: PathBuf,
     allowed: Vec<PathBuf>,
+    seen: Arc<Mutex<HashMap<PathBuf, FileSeen>>>,
 }
 
 impl ToolContext {
@@ -112,7 +166,33 @@ impl ToolContext {
         Ok(Self {
             root: root.as_ref().canonicalize()?,
             allowed: Vec::new(),
+            seen: Arc::default(),
         })
+    }
+
+    /// Records that a tool saw `seen.path` as it was at `seen.modified`.
+    pub fn record_seen(&self, seen: &FileSeen) {
+        self.seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(seen.path.clone(), seen.clone());
+    }
+
+    /// How a tool last saw the file `path` resolves to, if one has.
+    pub fn last_seen(&self, path: &Path) -> Option<FileSeen> {
+        self.seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(path)
+            .cloned()
+    }
+
+    fn changed_since_seen(&self, path: &Path, content: &[u8]) -> bool {
+        self.last_seen(path)
+            .zip(FileSeen::now(path, None))
+            .is_some_and(|(seen, now)| {
+                now.modified > seen.modified && seen.hash != Some(content_hash(content))
+            })
     }
 
     pub fn root(&self) -> &Path {
@@ -231,12 +311,17 @@ impl ToolSet {
         }
     }
 
-    /// Runs the tool called `name`. An unknown name, and a tool that
-    /// panics, give an error result.
+    /// Runs the tool called `name`, and records in `ctx` the file it says it
+    /// saw. An unknown name, and a tool that panics, give an error result.
     pub async fn call(&self, name: &str, input: &Value, ctx: &ToolContext) -> ToolOutput {
         match self.tools.iter().find(|(n, _)| n == name) {
             Some((_, tool)) => match AssertUnwindSafe(tool.call(input, ctx)).catch_unwind().await {
-                Ok(output) => output,
+                Ok(output) => {
+                    if let Some(seen) = &output.seen {
+                        ctx.record_seen(seen);
+                    }
+                    output
+                }
                 Err(panic) => {
                     let reason = panic
                         .downcast_ref::<&str>()
@@ -285,6 +370,34 @@ fn push_lines(out: &mut String, prefix: &str, text: &str) {
     }
 }
 
+fn existing_text(path: &Path, shown: &str, tool: &str) -> Result<Option<String>, String> {
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!(
+                "{shown}: not a regular file, so nothing was written"
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{shown}: {e}")),
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{shown}: {e}"))?;
+    String::from_utf8(bytes).map(Some).map_err(|_| {
+        format!(
+            "{shown}: not UTF-8 text, so nothing was written. {tool} writes UTF-8 and does not \
+             convert a file's encoding: change the file with `shell` in its own encoding, or \
+             delete it first to replace it with UTF-8 text"
+        )
+    })
+}
+
+fn modified_since_seen(shown: &str) -> String {
+    format!(
+        "{shown}: modified since it was read, either by the user or by a linter. Read it again \
+         before attempting to write it."
+    )
+}
+
 fn write_whole(path: &Path, content: &str, shown: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{shown}: {e}"))?;
@@ -308,6 +421,16 @@ fn opt_str_arg<'a>(input: &'a Value, key: &str) -> Result<Option<&'a str>, Strin
             .as_str()
             .map(Some)
             .ok_or_else(|| format!("argument `{key}` must be a string")),
+    }
+}
+
+fn bool_arg(input: &Value, key: &str) -> Result<Option<bool>, String> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("argument `{key}` must be true or false")),
     }
 }
 

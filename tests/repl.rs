@@ -656,6 +656,45 @@ fn continue_sends_the_earlier_messages() {
     assert_eq!(requests[0]["system"], requests[1]["system"]);
 }
 
+#[test]
+fn a_file_changed_since_it_was_read_is_still_refused_after_a_resume_and_a_compaction() {
+    let world = World::new();
+    let file = world.project.join("a.txt");
+    std::fs::write(&file, "one\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+    session(&world, &[], &["read a.txt"]);
+    std::fs::write(&file, "changed\n").unwrap();
+
+    let mut repl = world.repl(&["--continue"]);
+    repl.prompt();
+    repl.send("big");
+    repl.prompt();
+    repl.send("write a.txt");
+    repl.expect("allow? ");
+    repl.send("y");
+    repl.expect("done");
+    repl.prompt();
+    assert!(repl.finish().status.success());
+
+    let requests = world.requests();
+    assert!(requests.iter().any(is_summary_request));
+    let results = tool_results(requests.last().unwrap());
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["is_error"], true, "{}", results[0]);
+    assert_says(
+        &result_text(&results[0]),
+        "a.txt: modified since it was read",
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed\n");
+    let seen = records_of(&world.session_file(), "seen");
+    assert_eq!(seen[0]["path"], file.to_str().unwrap());
+}
+
 const KEPT_PROMPT_NOTICE: &str = "[this session keeps the system prompt and tools it started with; this build's take effect after the next compaction]";
 
 #[test]
