@@ -1095,6 +1095,97 @@ async fn write_file_refuses_to_overwrite_a_file_that_is_not_utf8() {
 }
 
 #[tokio::test]
+async fn a_file_whose_content_changed_without_a_later_time_is_changed_after_a_whole_read() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "edit.txt", "one\ntwo\n");
+    write(dir.path(), "write.txt", "one\ntwo\n");
+    let context = ToolContext::new(dir.path()).unwrap();
+    for path in ["edit.txt", "write.txt"] {
+        let (out, err) = call_in(&context, "read_file", json!({ "path": path })).await;
+        assert!(!err, "{out}");
+    }
+    for path in ["edit.txt", "write.txt"] {
+        write(dir.path(), path, "one\ntwo\nthree\n");
+        age(dir.path(), path);
+    }
+
+    let (edit, edit_err) = call_in(
+        &context,
+        "edit_file",
+        json!({ "path": "edit.txt", "old_string": "three", "new_string": "3" }),
+    )
+    .await;
+    let (written, write_err) = call_in(
+        &context,
+        "write_file",
+        json!({ "path": "write.txt", "content": "new\n" }),
+    )
+    .await;
+
+    assert!(!edit_err, "{edit}");
+    assert!(
+        edit.ends_with("Read it before edits that depend on surrounding content.)"),
+        "{edit}"
+    );
+    assert!(write_err, "{written}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("write.txt")).unwrap(),
+        "one\ntwo\nthree\n"
+    );
+}
+
+#[tokio::test]
+async fn a_compaction_forgets_only_the_reads_read_file_cut_short() {
+    let dir = tempfile::tempdir().unwrap();
+    let long: String = (1..=2001).map(|i| format!("{i}\n")).collect();
+    let wide: String = (0..100).map(|_| format!("{}\n", "w".repeat(600))).collect();
+    let files = [
+        ("long.txt", long.as_str(), json!({ "path": "long.txt" })),
+        (
+            "wide.txt",
+            wide.as_str(),
+            json!({ "path": "wide.txt", "limit": 200 }),
+        ),
+        (
+            "asked.txt",
+            long.as_str(),
+            json!({ "path": "asked.txt", "limit": 5 }),
+        ),
+        (
+            "part.txt",
+            "one\ntwo\n",
+            json!({ "path": "part.txt", "offset": 2 }),
+        ),
+    ];
+    let context = ToolContext::new(dir.path()).unwrap();
+    for (path, content, input) in &files {
+        write(dir.path(), path, content);
+        age(dir.path(), path);
+        let (out, err) = call_in(&context, "read_file", input.clone()).await;
+        assert!(!err, "{out}");
+    }
+    for (path, _, _) in &files {
+        write(dir.path(), path, "changed\n");
+    }
+
+    context.forget_cut();
+
+    let mut refused = Vec::new();
+    for (path, _, _) in &files {
+        let (_, err) = call_in(
+            &context,
+            "write_file",
+            json!({ "path": path, "content": "new\n" }),
+        )
+        .await;
+        if err {
+            refused.push(*path);
+        }
+    }
+    assert_eq!(refused, ["asked.txt", "part.txt"]);
+}
+
+#[tokio::test]
 async fn write_file_refuses_a_file_changed_since_it_was_read_whole_or_in_part() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "whole.txt", "one\ntwo\n");
@@ -1651,6 +1742,45 @@ async fn edit_file_approval_says_when_it_replaces_every_occurrence() {
 
     assert_eq!(approver.0[0].1, "a.txt\n(every occurrence)\n- x\n+ y");
     assert_eq!(approver.0[1].1, "a.txt\n- y\n+ z");
+}
+
+#[tokio::test]
+async fn edit_file_approval_with_an_empty_old_string_says_what_it_overwrites() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "blank.txt", " \n");
+    let calls = [
+        (
+            "toolu_1",
+            "edit_file",
+            json!({ "path": "blank.txt", "old_string": "", "new_string": "x" }),
+        ),
+        (
+            "toolu_2",
+            "edit_file",
+            json!({ "path": "new.txt", "old_string": "", "new_string": "y" }),
+        ),
+    ];
+    let transport = FakeTransport::new()
+        .respond(200, vec![&tool_reply(&calls, "tool_use")])
+        .respond(200, vec![&text_reply("ok", "end_turn")]);
+    let agent = Agent::new(
+        Client::with_transport(config(), &transport),
+        "claude-haiku-5-5",
+        builtin(),
+        ToolContext::new(dir.path()).unwrap(),
+    );
+    let mut approver = Recorder(Vec::new());
+
+    agent
+        .run_turn(&mut vec![user("go")], &mut (), &mut approver)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        approver.0[0].1,
+        "blank.txt\n(overwrites the file's 2 bytes)\n+ x"
+    );
+    assert_eq!(approver.0[1].1, "new.txt\n(new file)\n+ y");
 }
 
 #[tokio::test]

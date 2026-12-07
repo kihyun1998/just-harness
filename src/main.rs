@@ -401,6 +401,7 @@ async fn compact<T: Transport>(
                     println!("[the summary was cut at max_tokens]");
                 }
                 *history = compacted(&text);
+                agent.context.forget_cut();
                 log.record_compact(&text);
                 println!("[compacted into a summary of {} bytes]", text.len());
                 Compacted::Done

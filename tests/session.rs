@@ -650,16 +650,19 @@ fn the_files_seen_read_back_through_drops_and_compactions_with_their_exact_times
         path: "/work/project/a.txt".into(),
         modified: UNIX_EPOCH + Duration::new(1_765_000_000, 123_456_789),
         hash: Some(u64::MAX),
+        cut: false,
     };
     let old = FileSeen {
         path: "/work/project/old.txt".into(),
         modified: UNIX_EPOCH - Duration::new(86_400, 5),
         hash: None,
+        cut: false,
     };
     let not_utf8 = FileSeen {
         path: std::ffi::OsStr::from_bytes(b"/work/project/\xff.txt").into(),
         modified: UNIX_EPOCH,
         hash: Some(1),
+        cut: false,
     };
     log.append(&text(Role::User, "hi")).unwrap();
     log.record_seen(&recent).unwrap();
@@ -672,6 +675,37 @@ fn the_files_seen_read_back_through_drops_and_compactions_with_their_exact_times
     assert_eq!(loaded.seen, [recent, old]);
     assert_eq!(loaded.skipped, 0);
     assert_eq!(records_of_type(log.path(), "seen"), 2);
+}
+
+#[test]
+fn a_compact_record_forgets_the_reads_read_file_cut_short() {
+    use std::time::UNIX_EPOCH;
+    let dir = tempfile::tempdir().unwrap();
+    let mut log = SessionLog::create(dir.path(), &meta("s1")).unwrap();
+    let seen = |path: &str, cut: bool| FileSeen {
+        path: path.into(),
+        modified: UNIX_EPOCH,
+        hash: None,
+        cut,
+    };
+    log.append(&text(Role::User, "hi")).unwrap();
+    log.record_seen(&seen("/work/project/cut.txt", true))
+        .unwrap();
+    log.record_seen(&seen("/work/project/kept.txt", false))
+        .unwrap();
+    log.record_compact("summary").unwrap();
+    log.record_seen(&seen("/work/project/after.txt", true))
+        .unwrap();
+
+    let loaded = load(log.path()).unwrap();
+    assert_eq!(
+        loaded.seen,
+        [
+            seen("/work/project/kept.txt", false),
+            seen("/work/project/after.txt", true)
+        ]
+    );
+    assert_eq!(loaded.skipped, 0);
 }
 
 fn records_of_type(path: &Path, kind: &str) -> usize {

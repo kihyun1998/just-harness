@@ -2,7 +2,8 @@ use serde_json::{Value, json};
 
 use super::{
     FileSeen, Tool, ToolContext, ToolFuture, ToolOutput, bool_arg, existing_text,
-    modified_since_seen, path_and_target, path_key, push_lines, str_arg, write_whole,
+    modified_since_seen, path_and_target, path_key, push_lines, str_arg, whole_file_note,
+    write_whole,
 };
 use crate::api;
 
@@ -47,7 +48,7 @@ impl Tool for EditFile {
         let field = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or("");
         let mut out = path_and_target(input, ctx);
         if field("old_string").is_empty() {
-            out.push_str("\n(new or empty file)");
+            out.push_str(&whole_file_note(input, ctx));
         }
         if input.get("replace_all") == Some(&Value::Bool(true)) {
             out.push_str("\n(every occurrence)");
@@ -88,7 +89,7 @@ fn edit(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
         write_whole(&path, new, &shown)?;
         return Ok(
             ToolOutput::ok(format!("Wrote {shown} ({} lines)", new.lines().count()))
-                .with_seen(FileSeen::now(&path, Some(new.as_bytes()))),
+                .with_seen(FileSeen::written(&path, new.as_bytes())),
         );
     }
     let Some(content) = content else {
@@ -98,56 +99,48 @@ fn edit(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
     };
 
     let found = find(&content, old, new);
-    let starts: Vec<usize> = match &found {
-        Some((actual, _)) => content
+    let starts: Vec<usize> = found.as_ref().map_or_else(Vec::new, |(actual, _)| {
+        content
             .match_indices(actual.as_str())
             .map(|(i, _)| i)
-            .collect(),
-        None => Vec::new(),
-    };
-    let applies = starts.len() == 1 || (replace_all && !starts.is_empty());
+            .collect()
+    });
+    let n = starts.len();
     let changed = ctx.changed_since_seen(&path, content.as_bytes());
-    if changed && !applies {
+    if changed && !(n == 1 || (replace_all && n > 1)) {
         return Err(modified_since_seen(&shown));
     }
     let Some((old, new)) = found else {
         return Err(format!("{shown}: `old_string` not found"));
     };
-    let (updated, summary) = match starts.len() {
-        1 => (
-            content.replacen(&old, &new, 1),
-            format!(
-                "Edited {shown} ({} lines -> {} lines)",
-                old.lines().count(),
-                new.lines().count()
-            ),
-        ),
-        n if replace_all => (
-            content.replace(&old, &new),
-            format!(
-                "Edited {shown}: all {n} occurrences ({} lines -> {} lines each)",
-                old.lines().count(),
-                new.lines().count()
-            ),
-        ),
-        n => {
-            let lines: Vec<String> = starts
-                .iter()
-                .take(2)
-                .map(|&i| format!("line {}", content[..i].matches('\n').count() + 1))
-                .collect();
-            return Err(format!(
-                "{shown}: `old_string` has {n} matches (at {}{}); add surrounding lines to make \
-                 it unique, or set `replace_all` to replace every occurrence",
-                lines.join(", "),
-                if n > 2 { ", ..." } else { "" }
-            ));
-        }
+    if n > 1 && !replace_all {
+        let lines: Vec<String> = starts
+            .iter()
+            .take(2)
+            .map(|&i| format!("line {}", content[..i].matches('\n').count() + 1))
+            .collect();
+        return Err(format!(
+            "{shown}: `old_string` has {n} matches (at {}{}); add surrounding lines to make it \
+             unique, or set `replace_all` to replace every occurrence",
+            lines.join(", "),
+            if n > 2 { ", ..." } else { "" }
+        ));
+    }
+    let lines = format!(
+        "{} lines -> {} lines",
+        old.lines().count(),
+        new.lines().count()
+    );
+    let summary = if n == 1 {
+        format!("Edited {shown} ({lines})")
+    } else {
+        format!("Edited {shown}: all {n} occurrences ({lines} each)")
     };
+    let updated = content.replace(&old, &new);
     std::fs::write(&path, &updated).map_err(|e| format!("{shown}: {e}"))?;
     let note = if changed { CHANGED_NOTE } else { "" };
     Ok(ToolOutput::ok(format!("{summary}{note}"))
-        .with_seen(FileSeen::now(&path, Some(updated.as_bytes()))))
+        .with_seen(FileSeen::written(&path, updated.as_bytes())))
 }
 
 fn find(content: &str, old: &str, new: &str) -> Option<(String, String)> {

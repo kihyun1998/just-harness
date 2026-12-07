@@ -2,7 +2,8 @@ use serde_json::{Value, json};
 
 use super::{
     FileKind, FileSeen, Tool, ToolContext, ToolFuture, ToolOutput, existing_text, file_kind,
-    modified_since_seen, path_and_target, path_key, push_lines, str_arg, write_whole,
+    modified_since_seen, path_and_target, path_key, push_lines, str_arg, whole_file_note,
+    write_whole,
 };
 use crate::api;
 
@@ -41,20 +42,8 @@ impl Tool for WriteFile {
     /// the file is new or how many bytes it holds now, then the new content as
     /// `+ ` lines.
     fn approval_preview(&self, input: &Value, ctx: &ToolContext) -> String {
-        let path = input.get("path").and_then(Value::as_str).unwrap_or("");
         let mut out = path_and_target(input, ctx);
-        if let Ok(resolved) = ctx.resolve(path) {
-            match std::fs::metadata(&resolved) {
-                Ok(meta) if meta.is_file() => {
-                    out.push_str(&format!("\n(overwrites the file's {} bytes)", meta.len()));
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    out.push_str("\n(new file)");
-                }
-                Err(_) => {}
-            }
-        }
+        out.push_str(&whole_file_note(input, ctx));
         push_lines(
             &mut out,
             "+",
@@ -95,5 +84,5 @@ fn write(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
         },
         content.lines().count()
     ))
-    .with_seen(FileSeen::now(&path, Some(content.as_bytes()))))
+    .with_seen(FileSeen::written(&path, content.as_bytes())))
 }

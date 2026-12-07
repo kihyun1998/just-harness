@@ -12,8 +12,9 @@
 //! or `{"type":"context","files":[<ContextFile>]}`, the files the project
 //! context carries from there on, or `{"type":"block_removed",...RemovedBlock}`,
 //! a block taken out as [`replace_block`] does, or
-//! `{"type":"seen","path":<file>,"modified":<nanoseconds since the Unix epoch>,"hash":<n>}`,
-//! a file a tool saw ([`FileSeen`]), `hash` only when it saw all of it.
+//! `{"type":"seen","path":<file>,"modified":<nanoseconds since the Unix epoch>,"hash":<n>,"cut":true}`,
+//! a file a tool saw ([`FileSeen`]), `hash` only when it saw all of it and
+//! `cut` only when `read_file` cut it short.
 
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::hash::{BuildHasher, Hasher};
@@ -187,6 +188,9 @@ impl SessionLog {
         if let Some(hash) = seen.hash {
             line["hash"] = json!(hash);
         }
+        if seen.cut {
+            line["cut"] = json!(true);
+        }
         self.write_line(&line)
     }
 
@@ -320,6 +324,7 @@ fn read_session(path: &Path, file: impl Read) -> std::io::Result<Loaded> {
                 Some(summary) => {
                     history = compacted(summary);
                     context = None;
+                    seen.retain(|file: &FileSeen| !file.cut);
                 }
                 None => skipped += 1,
             },
@@ -349,6 +354,7 @@ fn read_session(path: &Path, file: impl Read) -> std::io::Result<Loaded> {
                     path: PathBuf::from(path),
                     modified: time_of(modified),
                     hash: record["hash"].as_u64(),
+                    cut: record["cut"] == true,
                 }),
                 _ => skipped += 1,
             },

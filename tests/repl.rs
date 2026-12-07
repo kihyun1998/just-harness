@@ -695,6 +695,42 @@ fn a_file_changed_since_it_was_read_is_still_refused_after_a_resume_and_a_compac
     assert_eq!(seen[0]["path"], file.to_str().unwrap());
 }
 
+#[test]
+fn a_compaction_forgets_a_read_that_read_file_cut_short() {
+    let world = World::new();
+    let file = world.project.join("a.txt");
+    let long: String = (1..=2001).map(|i| format!("{i}\n")).collect();
+    std::fs::write(&file, long).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+
+    let mut repl = world.repl(&[]);
+    repl.prompt();
+    repl.send("read a.txt");
+    repl.prompt();
+    std::fs::write(&file, "changed\n").unwrap();
+    repl.send("big");
+    repl.prompt();
+    repl.send("write a.txt");
+    repl.expect("allow? ");
+    repl.send("y");
+    repl.expect("done");
+    repl.prompt();
+    assert!(repl.finish().status.success());
+
+    let requests = world.requests();
+    assert!(requests.iter().any(is_summary_request));
+    let results = tool_results(requests.last().unwrap());
+    assert_eq!(results.len(), 1);
+    assert_says(&result_text(&results[0]), "Overwrote a.txt");
+    let seen = records_of(&world.session_file(), "seen");
+    assert_eq!(seen[0]["cut"], true);
+}
+
 const KEPT_PROMPT_NOTICE: &str = "[this session keeps the system prompt and tools it started with; this build's take effect after the next compaction]";
 
 #[test]

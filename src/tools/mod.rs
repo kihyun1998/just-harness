@@ -122,20 +122,26 @@ pub struct FileSeen {
     pub modified: SystemTime,
     /// The [`content_hash`] of the whole file, when the tool saw all of it.
     pub hash: Option<u64>,
+    /// Whether `read_file` stopped at its own line or byte limit; a
+    /// compaction forgets such a record.
+    pub cut: bool,
 }
 
 impl FileSeen {
-    /// The file at `path` with its modification time now, and the hash of
-    /// `content` when it is the whole file; `None` when the modification time
-    /// cannot be read.
-    pub fn now(path: &Path, content: Option<&[u8]>) -> Option<Self> {
-        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    /// The file at `path` as written with `content`, its whole content now;
+    /// `None` when its modification time cannot be read.
+    pub fn written(path: &Path, content: &[u8]) -> Option<Self> {
         Some(Self {
             path: path.to_path_buf(),
-            modified,
-            hash: content.map(content_hash),
+            modified: modified(path)?,
+            hash: Some(content_hash(content)),
+            cut: false,
         })
     }
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 /// The 64-bit FNV-1a hash of `bytes` with each `\r\n` taken as `\n`, the
@@ -187,12 +193,20 @@ impl ToolContext {
             .cloned()
     }
 
+    /// Forgets the records of reads `read_file` cut short, as a compaction
+    /// does.
+    pub fn forget_cut(&self) {
+        self.seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|_, seen| !seen.cut);
+    }
+
     fn changed_since_seen(&self, path: &Path, content: &[u8]) -> bool {
-        self.last_seen(path)
-            .zip(FileSeen::now(path, None))
-            .is_some_and(|(seen, now)| {
-                now.modified > seen.modified && seen.hash != Some(content_hash(content))
-            })
+        self.last_seen(path).is_some_and(|seen| match seen.hash {
+            Some(hash) => hash != content_hash(content),
+            None => modified(path).is_some_and(|now| now > seen.modified),
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -353,6 +367,18 @@ fn path_and_target(input: &Value, ctx: &ToolContext) -> String {
             format!("{path} -> {}", ctx.display(&resolved))
         }
         _ => path.to_string(),
+    }
+}
+
+fn whole_file_note(input: &Value, ctx: &ToolContext) -> String {
+    let path = input.get("path").and_then(Value::as_str).unwrap_or("");
+    let Ok(resolved) = ctx.resolve(path) else {
+        return String::new();
+    };
+    match std::fs::metadata(resolved) {
+        Ok(meta) if meta.is_file() => format!("\n(overwrites the file's {} bytes)", meta.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "\n(new file)".into(),
+        _ => String::new(),
     }
 }
 

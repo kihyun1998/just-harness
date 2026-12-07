@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::{
-    FileSeen, Tool, ToolContext, ToolFuture, ToolOutput, content_hash, opt_str_arg, str_arg,
-    u64_arg,
+    FileSeen, Tool, ToolContext, ToolFuture, ToolOutput, content_hash, modified, opt_str_arg,
+    str_arg, u64_arg,
 };
 use crate::api;
 
@@ -124,28 +124,35 @@ impl Tool for ReadFile {
 
 async fn read(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
     let path = ctx.resolve_file(str_arg(input, "path")?)?;
-    let seen = FileSeen::now(&path, None);
+    let modified = modified(&path);
     let shown = ctx.display(&path);
-    let (output, hash) = read_resolved(input, path, shown).await?;
-    Ok(output.with_seen(seen.map(|seen| FileSeen { hash, ..seen })))
+    let (output, hash, cut) = read_resolved(input, path.clone(), shown).await?;
+    Ok(output.with_seen(modified.map(|modified| FileSeen {
+        path,
+        modified,
+        hash,
+        cut,
+    })))
 }
 
 async fn read_resolved(
     input: &Value,
     path: PathBuf,
     shown: String,
-) -> Result<(ToolOutput, Option<u64>), String> {
+) -> Result<(ToolOutput, Option<u64>, bool), String> {
     let offset = u64_arg(input, "offset")?.unwrap_or(1).max(1) as usize;
-    let limit = u64_arg(input, "limit")?
-        .map(|l| l.max(1) as usize)
-        .unwrap_or(DEFAULT_READ_LIMIT);
+    let asked = u64_arg(input, "limit")?.map(|l| l.max(1) as usize);
+    let limit = asked.unwrap_or(DEFAULT_READ_LIMIT);
     match file_kind(&path) {
         FileKind::Text => {}
-        FileKind::Image => return Ok((read_image(&path, &shown)?, None)),
-        FileKind::Notebook => return read_notebook(&path, &shown),
+        FileKind::Image => return Ok((read_image(&path, &shown)?, None, false)),
+        FileKind::Notebook => {
+            let (output, hash) = read_notebook(&path, &shown)?;
+            return Ok((output, Some(hash), false));
+        }
         FileKind::Pdf => {
             let pages = opt_str_arg(input, "pages")?;
-            return Ok((pdf::read(&path, &shown, pages).await?, None));
+            return Ok((pdf::read(&path, &shown, pages).await?, None, false));
         }
         FileKind::Binary => return Err(binary_refusal(&path)),
     }
@@ -153,11 +160,12 @@ async fn read_resolved(
     let text = String::from_utf8(bytes).map_err(|_| format!("{shown}: not UTF-8 text"))?;
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
-    let hash = content_hash(text.as_bytes());
+    let hash = || content_hash(text.as_bytes());
     if total == 0 {
         return Ok((
             ToolOutput::ok(format!("[{shown} is empty]")),
-            (offset == 1).then_some(hash),
+            (offset == 1).then(hash),
+            false,
         ));
     }
     if offset > total {
@@ -187,7 +195,8 @@ async fn read_resolved(
         out.push(format!("[lines {offset}-{end} of {total}{more}]"));
     }
     let whole = offset == 1 && end == total;
-    Ok((ToolOutput::ok(out.join("\n")), whole.then_some(hash)))
+    let cut = end < last || (asked.is_none() && end < total);
+    Ok((ToolOutput::ok(out.join("\n")), whole.then(hash), cut))
 }
 
 fn binary_refusal(path: &Path) -> String {
@@ -224,15 +233,16 @@ fn read_image(path: &Path, shown: &str) -> Result<ToolOutput, String> {
     };
     let prepared = image::prepare(&bytes, format).map_err(|e| format!("{shown}: {e}"))?;
     Ok(ToolOutput {
-        content: format!("[image {shown}, {}x{}]", prepared.width, prepared.height),
         blocks: vec![prepared.block],
         after: prepared.note,
-        is_error: false,
-        seen: None,
+        ..ToolOutput::ok(format!(
+            "[image {shown}, {}x{}]",
+            prepared.width, prepared.height
+        ))
     })
 }
 
-fn read_notebook(path: &Path, shown: &str) -> Result<(ToolOutput, Option<u64>), String> {
+fn read_notebook(path: &Path, shown: &str) -> Result<(ToolOutput, u64), String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("{shown}: {e}"))?;
     if !meta.is_file() {
         return Err(format!(
@@ -248,13 +258,10 @@ fn read_notebook(path: &Path, shown: &str) -> Result<(ToolOutput, Option<u64>), 
     let bytes = std::fs::read(path).map_err(|e| format!("{shown}: {e}"))?;
     let blocks = notebook::render(&bytes)?;
     let output = ToolOutput {
-        content: format!("[notebook {shown}]"),
         blocks,
-        after: None,
-        is_error: false,
-        seen: None,
+        ..ToolOutput::ok(format!("[notebook {shown}]"))
     };
-    Ok((output, Some(content_hash(&bytes))))
+    Ok((output, content_hash(&bytes)))
 }
 
 fn cut(line: &str) -> String {

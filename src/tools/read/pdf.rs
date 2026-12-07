@@ -107,11 +107,8 @@ async fn read_whole(
         },
     }));
     Ok(ToolOutput {
-        content: text.clone(),
-        blocks: vec![ContentBlock::text(text), document],
-        after: None,
-        is_error: false,
-        seen: None,
+        blocks: vec![ContentBlock::text(text.clone()), document],
+        ..ToolOutput::ok(text)
     })
 }
 
@@ -148,11 +145,8 @@ async fn read_pages(
     let mut blocks = vec![ContentBlock::text(text.clone())];
     blocks.extend(images);
     Ok(ToolOutput {
-        content: text,
         blocks,
-        after: None,
-        is_error: false,
-        seen: None,
+        ..ToolOutput::ok(text)
     })
 }
 
