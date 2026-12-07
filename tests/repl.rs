@@ -656,6 +656,8 @@ fn continue_sends_the_earlier_messages() {
     assert_eq!(requests[0]["system"], requests[1]["system"]);
 }
 
+const KEPT_PROMPT_NOTICE: &str = "[this session keeps the system prompt and tools it started with; this build's take effect after the next compaction]";
+
 #[test]
 fn a_resumed_session_sends_its_recorded_prompt_until_a_compaction() {
     let world = World::new();
@@ -673,7 +675,8 @@ fn a_resumed_session_sends_its_recorded_prompt_until_a_compaction() {
         .collect();
     std::fs::write(&file, lines.concat()).unwrap();
 
-    session(&world, &["--continue"], &["big", "next"]);
+    let resumed = session(&world, &["--continue"], &["big", "next"]);
+    assert_says(&resumed.stdout, KEPT_PROMPT_NOTICE);
     let requests = world.requests();
     assert_eq!(requests.len(), 4);
     let current = &requests[0]["system"];
@@ -710,6 +713,7 @@ fn resume_finds_a_session_by_id_and_by_path() {
         .to_string();
 
     let by_id = session(&world, &["--resume", &id], &["second"]);
+    assert_never_says(&by_id.stdout, KEPT_PROMPT_NOTICE);
     assert_says(
         &by_id.stdout,
         &format!("session {id} resumed with 2 message(s)"),
