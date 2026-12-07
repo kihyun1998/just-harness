@@ -306,18 +306,22 @@ impl Repl {
     // tokio's `ctrl_c` listener subscribes at the signal's current version
     // (`watch::Sender::subscribe`, tokio 1.54.1), so a SIGINT that lands
     // before the REPL makes its next listener is not seen: send until it is.
-    fn interrupt(&mut self, needle: &str) -> String {
+    fn sigint_until<T>(
+        &mut self,
+        mut landed: impl FnMut(&mut Repl, Duration) -> Option<T>,
+    ) -> Option<T> {
         let deadline = Instant::now() + WAIT;
         while Instant::now() < deadline {
             self.sigint();
-            if self
-                .out
-                .find(self.at, needle, Duration::from_secs(2))
-                .is_some()
-            {
-                return self.expect(needle);
+            if let Some(found) = landed(self, Duration::from_secs(2)) {
+                return Some(found);
             }
         }
+        None
+    }
+
+    fn interrupt(&mut self, needle: &str) -> String {
+        self.sigint_until(|repl, wait| repl.out.find(repl.at, needle, wait));
         self.expect(needle)
     }
 
@@ -447,6 +451,20 @@ fn count(text: &str, needle: &str) -> usize {
     text.matches(needle).count()
 }
 
+#[track_caller]
+fn assert_says(text: &str, words: &str) {
+    assert!(text.contains(words), "{words:?} is not in:\n{text}");
+}
+
+#[track_caller]
+fn assert_never_says(text: &str, words: &str) {
+    assert!(
+        !text.contains(words),
+        "{words:?} is in:
+{text}"
+    );
+}
+
 #[test]
 fn a_call_answered_y_runs() {
     let world = World::new();
@@ -566,22 +584,36 @@ fn control_characters_from_the_model_and_tools_are_shown_replaced() {
     std::fs::write(world.project.join("evil.txt"), "a\x1b[2Jb\u{202e}c\n").unwrap();
     let ended = session(&world, &[], &["ctrl", "read evil.txt"]);
 
-    assert!(
-        ended.stdout.contains(
-            "red \u{FFFD}[31mtext\u{FFFD}[0m, bell \u{FFFD}, \u{FFFD}right-to-left\u{FFFD}, \
-             zero\u{FFFD}width, tab\tand newline\nend"
-        ),
-        "{}",
-        ended.stdout
+    assert_says(
+        &ended.stdout,
+        "red \u{FFFD}[31mtext\u{FFFD}[0m, bell \u{FFFD}, \u{FFFD}right-to-left\u{FFFD}, \
+             zero\u{FFFD}width, tab\tand newline\nend",
     );
-    assert!(
-        ended.stdout.contains("a\u{FFFD}[2Jb\u{FFFD}c"),
-        "{}",
-        ended.stdout
-    );
+    assert_says(&ended.stdout, "a\u{FFFD}[2Jb\u{FFFD}c");
     for c in ['\x1b', '\x07', '\u{202e}', '\u{202c}', '\u{200b}'] {
-        assert!(!ended.stdout.contains(c), "{c:?} reached the terminal");
+        assert_never_says(&ended.stdout, &c.to_string());
     }
+}
+
+#[test]
+fn control_characters_in_an_approval_preview_are_shown_replaced() {
+    let world = World::new();
+    let mut repl = world.repl(&[]);
+    repl.prompt();
+    repl.send("write a\x1b[2Jb\u{202e}c.txt");
+    let shown = repl.expect("allow? ");
+    repl.send("n");
+    repl.prompt();
+    assert!(repl.finish().status.success());
+
+    assert_says(&shown, "\n  a\u{FFFD}[2Jb\u{FFFD}c.txt\n  (new file)\n");
+    for c in ['\x1b', '\u{202e}'] {
+        assert_never_says(&shown, &c.to_string());
+    }
+    let requests = world.requests();
+    assert_eq!(requests.len(), 2);
+    let call = &requests[1]["messages"][1]["content"][0];
+    assert_eq!(call["input"]["path"], "a\x1b[2Jb\u{202e}c.txt");
 }
 
 #[test]
@@ -618,14 +650,41 @@ fn continue_sends_the_earlier_messages() {
     session(&world, &[], &["hello"]);
     let ended = session(&world, &["--continue"], &["again"]);
 
-    assert!(
-        ended.stdout.contains("resumed with 2 message(s)"),
-        "{}",
-        ended.stdout
-    );
+    assert_says(&ended.stdout, "resumed with 2 message(s)");
     let requests = world.requests();
     assert_eq!(message_texts(&requests[1]), ["hello", "ok", "again"]);
     assert_eq!(requests[0]["system"], requests[1]["system"]);
+}
+
+#[test]
+fn a_resumed_session_sends_its_recorded_prompt_until_a_compaction() {
+    let world = World::new();
+    session(&world, &[], &["hello"]);
+    let file = world.session_file();
+    let recorded = "the system prompt this session recorded";
+    let lines: Vec<String> = records(&file)
+        .into_iter()
+        .map(|mut record| {
+            if record["type"] == "prompt" {
+                record["system"][0]["text"] = recorded.into();
+            }
+            format!("{record}\n")
+        })
+        .collect();
+    std::fs::write(&file, lines.concat()).unwrap();
+
+    session(&world, &["--continue"], &["big", "next"]);
+    let requests = world.requests();
+    assert_eq!(requests.len(), 4);
+    let current = &requests[0]["system"];
+    assert_ne!(current[0]["text"], recorded);
+    assert_eq!(requests[1]["system"][0]["text"], recorded);
+    assert!(is_summary_request(&requests[2]));
+    assert_eq!(requests[2]["system"][0]["text"], recorded);
+    assert_eq!(&requests[3]["system"], current);
+    let prompts = records_of(&file, "prompt");
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[1]["system"][0]["text"], current[0]["text"]);
 }
 
 #[test]
@@ -634,13 +693,7 @@ fn continue_with_no_session_for_the_folder_is_refused() {
     let ended = world.repl(&["--continue"]).finish();
 
     assert_eq!(ended.status.code(), Some(1));
-    assert!(
-        ended
-            .stderr
-            .contains("no session to continue for this folder"),
-        "{}",
-        ended.stderr
-    );
+    assert_says(&ended.stderr, "no session to continue for this folder");
     assert!(world.requests().is_empty());
 }
 
@@ -657,21 +710,15 @@ fn resume_finds_a_session_by_id_and_by_path() {
         .to_string();
 
     let by_id = session(&world, &["--resume", &id], &["second"]);
-    assert!(
-        by_id
-            .stdout
-            .contains(&format!("session {id} resumed with 2 message(s)")),
-        "{}",
-        by_id.stdout
+    assert_says(
+        &by_id.stdout,
+        &format!("session {id} resumed with 2 message(s)"),
     );
     let path = world.session_file().display().to_string();
     let by_path = session(&world, &["--resume", &path], &["third"]);
-    assert!(
-        by_path
-            .stdout
-            .contains(&format!("session {id} resumed with 4 message(s)")),
-        "{}",
-        by_path.stdout
+    assert_says(
+        &by_path.stdout,
+        &format!("session {id} resumed with 4 message(s)"),
     );
     let requests = world.requests();
     assert_eq!(
@@ -694,12 +741,9 @@ fn a_session_another_repl_holds_is_refused_and_left_as_it_was() {
     for args in [vec!["--continue"], vec!["--resume", &path]] {
         let ended = world.repl(&args).finish();
         assert_eq!(ended.status.code(), Some(1), "{args:?}");
-        assert!(
-            ended
-                .stderr
-                .contains(&format!("{path}: another REPL is running this session")),
-            "{}",
-            ended.stderr
+        assert_says(
+            &ended.stderr,
+            &format!("{path}: another REPL is running this session"),
         );
     }
     assert_eq!(std::fs::read(&file).unwrap(), before);
@@ -721,18 +765,11 @@ fn a_session_ended_during_a_tool_call_resumes_with_the_call_answered() {
     first.kill();
 
     let ended = session(&world, &["--continue"], &["hello"]);
-    assert!(
-        ended
-            .stdout
-            .contains("[the session ended during a tool call; it is answered as having no result]"),
-        "{}",
-        ended.stdout
+    assert_says(
+        &ended.stdout,
+        "[the session ended during a tool call; it is answered as having no result]",
     );
-    assert!(
-        ended.stdout.contains("resumed with 3 message(s)"),
-        "{}",
-        ended.stdout
-    );
+    assert_says(&ended.stdout, "resumed with 3 message(s)");
     assert!(!world.project.join("notes.txt").exists());
     let requests = world.requests();
     let messages = requests[1]["messages"].as_array().unwrap();
@@ -771,18 +808,11 @@ fn a_session_with_an_unanswered_call_inside_is_cut_there() {
     std::fs::write(&file, kept.concat()).unwrap();
 
     let ended = session(&world, &["--continue"], &["next"]);
-    assert!(
-        ended.stdout.contains(
-            "[a tool call at message 2 has no recorded result; the history is cut there]"
-        ),
-        "{}",
-        ended.stdout
+    assert_says(
+        &ended.stdout,
+        "[a tool call at message 2 has no recorded result; the history is cut there]",
     );
-    assert!(
-        ended.stdout.contains("resumed with 1 message(s)"),
-        "{}",
-        ended.stdout
-    );
+    assert_says(&ended.stdout, "resumed with 1 message(s)");
     let requests = world.requests();
     assert_eq!(
         message_texts(requests.last().unwrap()),
@@ -804,13 +834,9 @@ fn a_new_session_starts_with_the_instruction_files_and_the_memory_index() {
     std::fs::write(memory.join("MEMORY.md"), "- remembered\n").unwrap();
 
     let ended = session(&world, &[], &["hello", "again"]);
-    assert!(
-        ended.stdout.contains(&format!(
-            "[loaded {}]",
-            world.project.join("AGENTS.md").display()
-        )),
-        "{}",
-        ended.stdout
+    assert_says(
+        &ended.stdout,
+        &format!("[loaded {}]", world.project.join("AGENTS.md").display()),
     );
     let requests = world.requests();
     let first = message_texts(&requests[0]);
@@ -855,13 +881,7 @@ fn a_resume_sends_the_instruction_files_that_changed_once() {
 
     std::fs::write(&agents, "version two\n").unwrap();
     let ended = session(&world, &["--continue"], &["changed", "after"]);
-    assert!(
-        ended
-            .stdout
-            .contains(&format!("[loaded {}]", agents.display())),
-        "{}",
-        ended.stdout
-    );
+    assert_says(&ended.stdout, &format!("[loaded {}]", agents.display()));
     let requests = world.requests();
     let changed = message_texts(&requests[2]);
     let update = &changed[changed.len() - 2];
@@ -878,12 +898,9 @@ fn a_resume_sends_the_instruction_files_that_changed_once() {
 
     std::fs::remove_file(&agents).unwrap();
     let ended = session(&world, &["--continue"], &["gone"]);
-    assert!(
-        ended
-            .stdout
-            .contains(&format!("[no longer present {}]", agents.display())),
-        "{}",
-        ended.stdout
+    assert_says(
+        &ended.stdout,
+        &format!("[no longer present {}]", agents.display()),
     );
     let gone = message_texts(world.requests().last().unwrap());
     assert!(
@@ -966,11 +983,7 @@ fn old_tool_results_are_cleared_at_the_start_of_the_next_turn() {
         ],
     );
 
-    assert!(
-        ended.stdout.contains("[cleared 1 old tool result(s), "),
-        "{}",
-        ended.stdout
-    );
+    assert_says(&ended.stdout, "[cleared 1 old tool result(s), ");
     let requests = world.requests();
     assert_eq!(requests.len(), 9);
     let before = &requests[7]["messages"];
@@ -1043,13 +1056,9 @@ fn recent_files_come_back_after_a_compaction_and_only_then() {
     std::fs::write(world.project.join("a.txt"), "alpha contents\n").unwrap();
     let ended = session(&world, &[], &["read a.txt big", "hello", "next"]);
 
-    assert!(
-        ended.stdout.contains(&format!(
-            "[put back {}]",
-            world.project.join("a.txt").display()
-        )),
-        "{}",
-        ended.stdout
+    assert_says(
+        &ended.stdout,
+        &format!("[put back {}]", world.project.join("a.txt").display()),
     );
     let requests = world.requests();
     assert_eq!(requests.len(), 5);
@@ -1186,11 +1195,7 @@ fn a_summary_whose_next_request_is_small_keeps_compaction_going() {
         "{}",
         ended.stdout
     );
-    assert!(
-        !ended.stdout.contains("[automatic compaction stopped"),
-        "{}",
-        ended.stdout
-    );
+    assert_never_says(&ended.stdout, "[automatic compaction stopped");
 }
 
 #[test]
@@ -1198,25 +1203,15 @@ fn a_line_refused_as_too_long_is_sent_again_once_after_a_compaction() {
     let world = World::with_fake(&["--limit", "30000"]);
     let ended = session(&world, &[], &["huge", "hello"]);
 
-    assert!(
-        ended
-            .stdout
-            .contains("[the API refused the request as too long; trying to compact]"),
-        "{}",
-        ended.stdout
+    assert_says(
+        &ended.stdout,
+        "[the API refused the request as too long; trying to compact]",
     );
-    assert!(
-        !ended.stdout.contains("[your line was not sent]"),
-        "{}",
-        ended.stdout
-    );
-    assert!(!ended.stdout.contains("[error"), "{}", ended.stdout);
-    assert!(
-        ended.stdout.contains(
-            "[too long still; asking for a summary of nothing, so the conversation is lost]"
-        ),
-        "{}",
-        ended.stdout
+    assert_never_says(&ended.stdout, "[your line was not sent]");
+    assert_never_says(&ended.stdout, "[error");
+    assert_says(
+        &ended.stdout,
+        "[too long still; asking for a summary of nothing, so the conversation is lost]",
     );
     let requests = world.requests();
     let sent: Vec<&Value> = requests
@@ -1240,19 +1235,13 @@ fn a_summary_request_still_too_long_leaves_the_oldest_messages_out() {
     world.restart_fake(&["--limit", "30000"]);
     let ended = session(&world, &["--continue"], &["hello"]);
 
-    assert!(
-        ended
-            .stdout
-            .contains("[too long still; the oldest messages are left out of the summary]"),
-        "{}",
-        ended.stdout
+    assert_says(
+        &ended.stdout,
+        "[too long still; the oldest messages are left out of the summary]",
     );
-    assert!(
-        !ended
-            .stdout
-            .contains("[too long still; asking for a summary of nothing"),
-        "{}",
-        ended.stdout
+    assert_never_says(
+        &ended.stdout,
+        "[too long still; asking for a summary of nothing",
     );
     let requests = world.requests();
     let summaries: Vec<&Value> = requests.iter().filter(|r| is_summary_request(r)).collect();
@@ -1287,7 +1276,7 @@ fn a_compaction_refused_to_the_last_resort_keeps_the_conversation() {
         "; the conversation is kept whole]\n[your line was not sent]",
     ];
     for words in said {
-        assert!(ended.stdout.contains(words), "{words}\n{}", ended.stdout);
+        assert_says(&ended.stdout, words);
     }
     let requests = world.requests();
     let last = message_texts(requests.last().unwrap());
@@ -1304,12 +1293,9 @@ fn a_line_still_too_long_after_a_compaction_is_not_sent_a_third_time() {
     let long = "x".repeat(31_000);
     let ended = session(&world, &[], &["hello", &long]);
 
-    assert!(
-        ended
-            .stdout
-            .contains("[still too long right after a compaction]\n[your line was not sent]"),
-        "{}",
-        ended.stdout
+    assert_says(
+        &ended.stdout,
+        "[still too long right after a compaction]\n[your line was not sent]",
     );
     let sent = world
         .requests()
@@ -1326,13 +1312,10 @@ fn a_turn_refused_after_its_tools_ran_is_not_sent_again() {
     std::fs::write(world.project.join("big.txt"), line.repeat(400)).unwrap();
     let ended = session(&world, &[], &["hello", "read big.txt", "next"]);
 
-    assert!(
-        ended.stdout.contains("[compacted into a summary of ")
-            && ended.stdout.contains(
-                "[its tools had already run, so do not send your line as it was; send what is left of it]"
-            ),
-        "{}",
-        ended.stdout
+    assert_says(&ended.stdout, "[compacted into a summary of ");
+    assert_says(
+        &ended.stdout,
+        "[its tools had already run, so do not send your line as it was; send what is left of it]",
     );
     let requests = world.requests();
     let sent = requests
@@ -1351,12 +1334,9 @@ fn a_first_line_too_long_on_its_own_leaves_nothing_to_summarize() {
     let long = "x".repeat(31_000);
     let ended = session(&world, &[], &[&long, "hello"]);
 
-    assert!(
-        ended.stdout.contains(
-            "[too long, with nothing in the conversation to summarize; the instruction files are read again with your next line]\n[your line was not sent]"
-        ),
-        "{}",
-        ended.stdout
+    assert_says(
+        &ended.stdout,
+        "[too long, with nothing in the conversation to summarize; the instruction files are read again with your next line]\n[your line was not sent]",
     );
     let requests = world.requests();
     assert_eq!(requests.len(), 2);
@@ -1417,13 +1397,8 @@ fn ctrl_c_at_the_prompt_quits() {
     repl.prompt();
     repl.send("hello");
     repl.prompt();
-    let deadline = Instant::now() + WAIT;
-    let status = loop {
-        repl.sigint();
-        if let Some(status) = repl.exited_within(Duration::from_secs(2)) {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "the REPL did not quit");
-    };
+    let status = repl
+        .sigint_until(|repl, wait| repl.exited_within(wait))
+        .expect("the REPL did not quit");
     assert!(status.success());
 }
