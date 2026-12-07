@@ -56,6 +56,7 @@ wsl.exe -d Ubuntu -- bash -lc '. ~/.cargo/env; cd /mnt/c/<checkout> && CARGO_TAR
 - A build whose target folder is under `/mnt/c` is slow: review copies built there took up to 33 minutes on 2026-12-02.
 - `/mnt/c` ignores case and keeps 8.3 short names, so a test that depends on either behaves differently there and under `/tmp`.
 - A checkout from before #29's fix kills every process of the WSL user when a shell-timeout test runs.
+- `wsl.exe ... -- <command>` hands the command to the distribution's default shell as one line, so `$VAR` and `$(...)` are expanded there before `bash -lc` runs: `wsl.exe -d Ubuntu -- bash -c 'cd /; echo $PWD'` printed the checkout's `/mnt/c` path on 2026-12-07, and a `CARGO_TARGET_DIR=$PWD/target` build landed in the Windows checkout. `wsl.exe --exec` printed `/`. Use `--exec`, or a script file, for a command that relies on its own expansion.
 
 ## Traps met
 
@@ -63,5 +64,6 @@ wsl.exe -d Ubuntu -- bash -lc '. ~/.cargo/env; cd /mnt/c/<checkout> && CARGO_TAR
 - **zsh does not split `$FLAGS`.** `"$BIN" $FLAGS` with `--resume <path>` passes one argument and fails with the usage line.
 - **`timeout` is not on macOS.** `timeout 110 cargo build 2>&1 | grep ...` prints nothing and looks like a clean build.
 - **Mutation runs rebuild the binary.** `cargo test` builds `target/debug/just-harness` too, so do not drive the REPL while a mutation is applied.
+- **A copy refreshed with `rsync -a` can build nothing.** It puts back the source's older mtime over a mutated file, and cargo then printed `Finished` with no `Compiling` (#18's run): two mutations read as survived on the stale binary. Count a `src/` mutation only where the run printed `Compiling just-harness`.
 - **A pipe hides a failure.** Run the checks bare at the end: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
 - **A checker that cannot name a folder may block a command.** A hook on `git` commands refused `git -C <path>` and `cd` into a scratch folder in one command. Keep such setup in a script file.
