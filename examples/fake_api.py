@@ -5,7 +5,8 @@ Every request is appended to --log as one JSON line: path, size of its messages
 in bytes, whether it was refused, and the body. How to use it, on this harness
 and on Claude Code, is in docs/agents/measuring.md.
 
-What comes back depends on the last user line that is not a carried message:
+What comes back depends on the last user line that is not a carried message. A
+tool call is answered once a tool result comes after that line:
 
   read X      a read_file call on X; after its result, "done"
   edit X      an edit_file call creating X; after its result, "done"
@@ -46,25 +47,33 @@ CONTROL_TEXT = (
 )
 
 
-def texts(message):
+def blocks_of(message):
     content = message["content"]
     if isinstance(content, str):
-        return [content]
-    return [block["text"] for block in content if block.get("type") == "text"]
+        return [{"type": "text", "text": content}]
+    return content
 
 
-def last_user_line(messages):
+def texts(message):
+    return [block["text"] for block in blocks_of(message) if block.get("type") == "text"]
+
+
+def holds_result(blocks):
+    return any(block.get("type") == "tool_result" for block in blocks)
+
+
+def split_at_last_user_line(messages):
+    after = []
     for message in reversed(messages):
         if message["role"] != "user":
             continue
-        lines = [
-            text
-            for text in texts(message)
-            if not text.startswith((SUMMARY_REQUEST, *CARRIED))
-        ]
-        if lines:
-            return lines[-1]
-    return ""
+        for block in reversed(blocks_of(message)):
+            if block.get("type") == "text" and not block["text"].startswith(
+                (SUMMARY_REQUEST, *CARRIED)
+            ):
+                return block["text"], after
+            after.append(block)
+    return "", after
 
 
 def events(blocks, stop, input_tokens):
@@ -161,12 +170,10 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(raw)
         messages = body.get("messages", [])
         size = len(json.dumps(messages))
-        line = last_user_line(messages)
+        line, after_line = split_at_last_user_line(messages)
         last = messages[-1] if messages else {"content": ""}
         is_summary = any(t.startswith(SUMMARY_REQUEST) for t in texts(last))
-        answered = isinstance(last["content"], list) and any(
-            block.get("type") == "tool_result" for block in last["content"]
-        )
+        answered = holds_result(blocks_of(last) if is_summary else after_line)
         overflow = any(
             "overflow" in text
             for message in messages

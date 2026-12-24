@@ -31,6 +31,8 @@ claude -p --session-id <uuid> "first line" </dev/null
 claude -p --resume <uuid> "second line" </dev/null    # same variables, from any folder
 ```
 
+Last run against Claude Code 2.1.358, on Windows (2026-12-24).
+
 Read `messages` and `system` in the log. To measure the home folder's own files, set `HOME` to a scratch folder and unset `CLAUDE_CONFIG_DIR`. For worktrees, `git worktree add --orphan -b <name> <path>` needs no commit in the scratch repository.
 
 ## Driving this harness

@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant};
 use just_harness::clearing::CLEARED;
 use just_harness::compaction::{LEFT_OUT, SUMMARY_PREFIX, SUMMARY_REQUEST};
 use just_harness::memory::memory_dir;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -129,6 +130,21 @@ impl Fake {
 
     fn released(&self) -> usize {
         self.out.text().matches("released").count()
+    }
+
+    fn reply_to(&self, messages: Value) -> String {
+        let body = json!({ "messages": messages }).to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        write!(
+            stream,
+            "POST /v1/messages HTTP/1.0\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        reply
     }
 }
 
@@ -463,6 +479,67 @@ fn assert_never_says(text: &str, words: &str) {
         "{words:?} is in:
 {text}"
     );
+}
+
+#[test]
+fn the_fake_api_takes_a_call_as_answered_when_a_system_entry_follows_its_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::start(dir.path(), &[]);
+
+    let reply = fake.reply_to(json!([
+        {"role": "user", "content": "read a.txt"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "a.txt"}}
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1", "content": "text"}
+        ]},
+        {"role": "system", "content": "<total_tokens>1000 tokens left</total_tokens>"}
+    ]));
+
+    assert_says(&reply, r#""text": "done""#);
+    assert_never_says(&reply, "tool_use");
+}
+
+#[test]
+fn the_fake_api_answers_a_new_line_merged_after_the_results_of_the_last_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::start(dir.path(), &[]);
+
+    let reply = fake.reply_to(json!([
+        {"role": "user", "content": "read a.txt"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "a.txt"}}
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1", "content": "text"},
+            {"type": "text", "text": "read b.txt"}
+        ]}
+    ]));
+
+    assert_says(&reply, r#""type": "tool_use""#);
+    assert_says(&reply, "b.txt");
+}
+
+#[test]
+fn the_fake_api_reports_a_summary_after_an_answered_turn_without_the_result_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::start(dir.path(), &[]);
+
+    let reply = fake.reply_to(json!([
+        {"role": "user", "content": "read a.txt long"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "a.txt"}}
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1", "content": "text"}
+        ]},
+        {"role": "assistant", "content": "done"},
+        {"role": "user", "content": SUMMARY_REQUEST}
+    ]));
+
+    assert_says(&reply, "<summary>");
+    assert_says(&reply, r#""input_tokens": 30000"#);
 }
 
 #[test]
