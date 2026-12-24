@@ -1,6 +1,6 @@
 # Measuring without paid calls
 
-Claude Code's behaviour is the target (`docs/agents/thegraph.md`), and its docs do not cover everything: #17 found that every resume re-reads the instruction files, where the docs describe only `/cd`. The installed `claude` can be measured for free by pointing it at a local fake API. The same fake API drives this harness's REPL, by hand and in `tests/repl.rs` (#18).
+Claude Code's behaviour is the target (`docs/agents/thegraph.md`), and its docs do not cover everything. The installed `claude` can be measured for free by pointing it at a local fake API. The same fake API drives this harness's REPL, by hand and in `tests/repl.rs`.
 
 ## Rules
 
@@ -11,7 +11,7 @@ Claude Code's behaviour is the target (`docs/agents/thegraph.md`), and its docs 
 
 ## The fake API
 
-`examples/fake_api.py` logs every request and answers by the last user line. Its docstring lists the words it reacts to, and says how it serves requests and what it prints once listening. It needs Python 3.7 or later, for `ThreadingHTTPServer`. The flags are `--port` (18765 by default), `--log`, `--limit` (refuse past that many bytes of messages, as "prompt is too long"), `--report-tokens`, `--refuse-block <message>` (a 400 for any request holding an image or document block) and `--refuse-summary-with-results`.
+`examples/fake_api.py` logs every request and answers by the last user line. Its docstring lists the words it reacts to, and says how it serves requests and what it prints once listening. It needs Python 3.7 or later, for `ThreadingHTTPServer`. `--help` lists its flags.
 
 ```sh
 python3 examples/fake_api.py --port 18765 --log /tmp/x/requests.jsonl --limit 30000 &
@@ -53,10 +53,10 @@ wsl.exe -d Ubuntu -- bash -lc '. ~/.cargo/env; cd /mnt/c/<checkout> && CARGO_TAR
 ```
 
 - From Git Bash, set `MSYS_NO_PATHCONV=1` for a `wsl.exe` command that carries a `/mnt/...` path as an argument; without it the path is rewritten to a Windows one.
-- A build whose target folder is under `/mnt/c` is slow: review copies built there took up to 33 minutes on 2026-12-02.
+- A build whose target folder is under `/mnt/c` is slow: review copies built there took up to 33 minutes.
 - `/mnt/c` ignores case and keeps 8.3 short names, so a test that depends on either behaves differently there and under `/tmp`.
 - A checkout from before #29's fix kills every process of the WSL user when a shell-timeout test runs.
-- `wsl.exe ... -- <command>` hands the command to the distribution's default shell as one line, so `$VAR` and `$(...)` are expanded there before `bash -lc` runs: `wsl.exe -d Ubuntu -- bash -c 'cd /; echo $PWD'` printed the checkout's `/mnt/c` path on 2026-12-07, and a `CARGO_TARGET_DIR=$PWD/target` build landed in the Windows checkout. `wsl.exe --exec` printed `/`. Use `--exec`, or a script file, for a command that relies on its own expansion.
+- `wsl.exe ... -- <command>` hands the command to the distribution's default shell as one line, so `$VAR` and `$(...)` are expanded there before `bash -lc` runs, and `CARGO_TARGET_DIR=$PWD/target` lands in the Windows checkout. Use `wsl.exe --exec`, or a script file, for a command that relies on its own expansion.
 
 ## Traps met
 
@@ -64,6 +64,6 @@ wsl.exe -d Ubuntu -- bash -lc '. ~/.cargo/env; cd /mnt/c/<checkout> && CARGO_TAR
 - **zsh does not split `$FLAGS`.** `"$BIN" $FLAGS` with `--resume <path>` passes one argument and fails with the usage line.
 - **`timeout` is not on macOS.** `timeout 110 cargo build 2>&1 | grep ...` prints nothing and looks like a clean build.
 - **Mutation runs rebuild the binary.** `cargo test` builds `target/debug/just-harness` too, so do not drive the REPL while a mutation is applied.
-- **A mutation can build nothing.** A copy refreshed with `rsync -a` puts back the source's older mtime over a mutated file, and a `sed` then `touch` in the same second as the last build was not rebuilt either (cause not confirmed; with `sleep 1` before `touch` it was): cargo printed `Finished` with no `Compiling`, and the mutation read as survived on the stale binary (#18's runs). Count a `src/` mutation only where the run printed `Compiling just-harness`. The same holds the other way: a mutation copy and the checkout built into one `CARGO_TARGET_DIR` share their artifacts, so the checkout's next `cargo test` ran the last mutation's binary without rebuilding and failed on it (#25's follow-up, 2026-12-07). Give the copy its own target folder.
+- **A mutation can build nothing.** A copy refreshed with `rsync -a` puts back the source's older mtime over a mutated file, and a `sed` then `touch` in the same second as the last build was not rebuilt either (cause not confirmed; with `sleep 1` before `touch` it was): cargo printed `Finished` with no `Compiling`, and the mutation reads as survived on the stale binary. Count a `src/` mutation only where the run printed `Compiling just-harness`. The same holds the other way: a mutation copy and the checkout built into one `CARGO_TARGET_DIR` share their artifacts, so the checkout's next `cargo test` can run the last mutation's binary without rebuilding. Give the copy its own target folder.
 - **A pipe hides a failure.** Run the checks bare at the end: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
 - **A checker that cannot name a folder may block a command.** A hook on `git` commands refused `git -C <path>` and `cd` into a scratch folder in one command. Keep such setup in a script file.
