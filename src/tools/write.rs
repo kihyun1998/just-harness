@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use super::{
-    FileKind, FileSeen, Tool, ToolContext, ToolFuture, ToolOutput, existing_text, file_kind,
+    FileKind, Tool, ToolContext, ToolFuture, ToolOutput, existing_text, file_kind,
     modified_since_seen, path_and_target, path_key, push_lines, str_arg, whole_file_note,
     write_whole,
 };
@@ -84,5 +84,5 @@ fn write(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
         },
         content.lines().count()
     ))
-    .with_seen(FileSeen::written(&path, content.as_bytes())))
+    .with_written(&path, content))
 }

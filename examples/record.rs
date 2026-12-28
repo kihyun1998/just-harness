@@ -17,6 +17,7 @@ use just_harness::api::{
     ApiError, Client, ClientConfig, ContentBlock, CreateMessageRequest, HttpRequest, HttpResponse,
     MessageParam, ReqwestTransport, Role, Transport,
 };
+use just_harness::lsp::StartQuestion;
 use just_harness::tools::{ToolContext, builtin};
 use serde_json::{Value, json};
 
@@ -96,6 +97,10 @@ impl Approver for AskAtTerminal {
                 _ => {}
             }
         }
+    }
+
+    async fn start_servers(&mut self, _question: &StartQuestion) -> Option<bool> {
+        None
     }
 }
 

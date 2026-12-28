@@ -50,4 +50,4 @@ Checked on 2026-11-05 against a local fake API, running the same sequence as the
 
 ## Not built
 
-No `@path` imports, no instruction files from subfolders read on demand, no `claudeMdExcludes`, no `.claude/rules/`, no stripping of HTML comments, no `/memory` command, no reminder when `MEMORY.md` grows past its limits, and no project-level settings.
+No `@path` imports, no instruction files from subfolders read on demand, no `claudeMdExcludes`, no `.claude/rules/`, no stripping of HTML comments, no `/memory` command, no reminder when `MEMORY.md` grows past its limits, and no project-level settings. The settings file's other key, `lspServers`, is in [language-servers](language-servers.md).

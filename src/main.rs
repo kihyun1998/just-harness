@@ -20,9 +20,10 @@ use just_harness::compaction::{
     CompactGate, CompactGuard, CompactPolicy, SHRINK_ATTEMPTS, TouchedFiles, compacted,
     last_resort_summary_request, put_back, shrunk_summary_request, summary, summary_request,
 };
+use just_harness::lsp::{Consent, LanguageServers, StartQuestion};
 use just_harness::memory::{
-    ContextFile, INDEX_MAX_BYTES, INDEX_MAX_LINES, Settings, context_update, load_context,
-    memory_dir,
+    ContextFile, INDEX_MAX_BYTES, INDEX_MAX_LINES, Settings, consent_root, context_update,
+    load_context, memory_dir,
 };
 use just_harness::session::{
     FORMAT_VERSION, Prompt as SessionPrompt, SessionLog, SessionMeta, find_by_id, latest, new_id,
@@ -126,8 +127,8 @@ struct Prompt<'a> {
 /// How many preview lines are shown before the rest is counted.
 const PREVIEW_LINES: usize = 40;
 
-impl Approver for Prompt<'_> {
-    async fn approve(&mut self, request: &ApprovalRequest<'_>) -> Approval {
+impl Prompt<'_> {
+    fn drop_typed_ahead(&mut self) {
         let mut dropped = 0;
         while self.lines.try_recv().is_ok() {
             dropped += 1;
@@ -135,6 +136,35 @@ impl Approver for Prompt<'_> {
         if dropped > 0 {
             println!("  [{dropped} line(s) typed ahead were dropped]");
         }
+    }
+}
+
+impl Approver for Prompt<'_> {
+    async fn start_servers(&mut self, question: &StartQuestion) -> Option<bool> {
+        self.drop_typed_ahead();
+        println!(
+            "\n  The language server {} can report errors after each edit in {}.\n  \
+             It runs `{}`, and starting a language server can run this repository's own code, \
+             such as build scripts and macros.\n  \
+             The answer is saved for this repository and every server in your settings, in {}.",
+            printable(&question.server),
+            printable(&question.repository.display().to_string()),
+            printable(&question.command),
+            printable(&question.saved_in.display().to_string()),
+        );
+        loop {
+            print!("  start language servers here? [y]es / [n]o: ");
+            let _ = std::io::stdout().flush();
+            match self.lines.recv().await?.trim() {
+                "y" | "yes" => return Some(true),
+                "n" | "no" => return Some(false),
+                _ => {}
+            }
+        }
+    }
+
+    async fn approve(&mut self, request: &ApprovalRequest<'_>) -> Approval {
+        self.drop_typed_ahead();
         let key = (request.name.to_string(), request.key.clone());
         if self.session.contains(&key) {
             println!("  (allowed for this session)");
@@ -536,6 +566,13 @@ fn args() -> Result<Args, String> {
     Ok(parsed)
 }
 
+/// Says which language servers did not start or stopped, and why.
+fn report_servers(servers: &LanguageServers) {
+    for notice in servers.take_notices() {
+        println!("[{}]", printable(&notice));
+    }
+}
+
 /// Says which files were found and left out of the project context, and why.
 fn report_skipped(skipped: &[(PathBuf, String)]) {
     for (path, why) in skipped {
@@ -703,6 +740,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Agent::new(Client::new(config)?, MODEL, builtin(), context);
     agent.max_iterations = args.max_iterations;
     agent.prompt_cache = args.cache;
+    agent.language_servers = LanguageServers::new(
+        settings.lsp_servers,
+        &cwd,
+        Consent::new(
+            home.join(".just-harness").join("language-servers.json"),
+            consent_root(&cwd),
+        ),
+    );
     // This build's prompt; a resumed session may carry an earlier one.
     let current = SessionPrompt {
         system: vec![ContentBlock::text(system_prompt(&cwd, memory.as_deref()))],
@@ -751,6 +796,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A line refused as too long, to send again after the compaction.
     let mut resend: Option<String> = None;
     loop {
+        report_servers(&agent.language_servers);
         let retrying = resend.is_some();
         let line = match resend.take() {
             Some(line) => line,
@@ -865,7 +911,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let before = history.len();
         let message = MessageParam {
             role: Role::User,
-            content: vec![ContentBlock::text(line.clone())],
+            content: std::iter::once(line.clone())
+                .chain(agent.language_servers.take_diagnostics())
+                .map(ContentBlock::text)
+                .collect(),
         };
         log.append(&message);
         history.push(message);
@@ -893,6 +942,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         for message in &history[before..] {
             touched.observe(message, &cwd);
+        }
+        match &result {
+            Some(Ok(_)) => agent.language_servers.turn_kept(),
+            _ => agent.language_servers.turn_dropped(),
         }
         let Some(result) = result else {
             last_prompt = None;
@@ -987,5 +1040,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    agent.language_servers.shut_down().await;
+    report_servers(&agent.language_servers);
     Ok(())
 }

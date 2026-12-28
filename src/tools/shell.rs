@@ -7,6 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::{Tool, ToolContext, ToolFuture, ToolOutput, str_arg, u64_arg};
 use crate::api;
+use crate::process::{kill_group, spawn_in_group};
 
 pub const DEFAULT_SHELL_TIMEOUT_SECS: u64 = 120;
 pub const MAX_SHELL_TIMEOUT_SECS: u64 = 600;
@@ -74,19 +75,17 @@ async fn run(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
     let timeout_secs = u64_arg(input, "timeout_secs")?
         .unwrap_or(DEFAULT_SHELL_TIMEOUT_SECS)
         .clamp(1, MAX_SHELL_TIMEOUT_SECS);
-    let mut child = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .current_dir(ctx.root())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("could not start `sh`: {e}"))?;
-    let pid = child.id();
-    let mut guard = KillGroupOnDrop(pid);
+    let (mut child, mut guard) = spawn_in_group(
+        tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .current_dir(ctx.root())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .map_err(|e| format!("could not start `sh`: {e}"))?;
+    let pid = guard.0;
     let stdout = Arc::new(Mutex::new(Tail::default()));
     let stderr = Arc::new(Mutex::new(Tail::default()));
     let readers = [
@@ -197,29 +196,5 @@ impl Tail {
             shown.len(),
             shown.join("\n")
         ))
-    }
-}
-
-/// Kills the process group when dropped while armed: a cancelled tool call
-/// takes its command with it.
-struct KillGroupOnDrop(Option<u32>);
-
-impl Drop for KillGroupOnDrop {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0 {
-            kill_group(pid);
-        }
-    }
-}
-
-fn kill_group(pid: u32) {
-    if let Ok(group) = libc::pid_t::try_from(pid)
-        && group > 1
-    {
-        // SAFETY: killpg takes two integers and touches no memory of ours;
-        // POSIX leaves a group of 0 or 1 undefined, which the check above rules out.
-        unsafe {
-            libc::killpg(group, libc::SIGKILL);
-        }
     }
 }

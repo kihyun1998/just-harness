@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::{ContentBlock, MessageParam, Role};
+use crate::lsp::ServerConfig;
 use crate::session::folder_slug;
 
 /// The memory index's file name in the memory folder.
@@ -49,6 +50,8 @@ impl InstructionFiles {
 pub struct Settings {
     /// `"instructionFiles"`.
     pub instruction_files: InstructionFiles,
+    /// `"lspServers"`.
+    pub lsp_servers: Vec<ServerConfig>,
 }
 
 impl Settings {
@@ -73,6 +76,10 @@ impl Settings {
                         path.display()
                     )
                 })?;
+        }
+        if let Some(value) = json.get("lspServers") {
+            settings.lsp_servers = ServerConfig::parse_all(value)
+                .map_err(|why| format!("{}: {why}", path.display()))?;
         }
         Ok(settings)
     }
@@ -155,7 +162,7 @@ fn carries(path: &Path, dir: &Path) -> bool {
 /// The real paths of the main checkout and the worktree, when `cwd` is in a
 /// worktree whose main repository has a checkout.
 fn checkout_above_worktree(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
-    let worktree = cwd.ancestors().find(|dir| dir.join(".git").exists())?;
+    let worktree = git_top(cwd)?;
     let main = worktree_main(&worktree.join(".git"))?;
     main.join(".git")
         .is_dir()
@@ -217,6 +224,40 @@ pub fn project_root(cwd: &Path) -> PathBuf {
         }
     }
     cwd.to_path_buf()
+}
+
+/// The repository an answer of the user's about `cwd` holds for: the folder
+/// of the nearest `.git`, or the main repository when that folder is a
+/// worktree the main repository lists; `cwd` itself outside a repository.
+pub fn consent_root(cwd: &Path) -> PathBuf {
+    let Some(top) = git_top(cwd) else {
+        return cwd.to_path_buf();
+    };
+    worktree_main(&top.join(".git"))
+        .filter(|main| lists_worktree(main, top))
+        .unwrap_or_else(|| top.to_path_buf())
+}
+
+fn git_top(cwd: &Path) -> Option<&Path> {
+    cwd.ancestors().find(|dir| dir.join(".git").exists())
+}
+
+/// Whether the repository `main` names the folder `top` as a worktree. The
+/// folders are compared, not their `.git`, which can be a link to another's.
+fn lists_worktree(main: &Path, top: &Path) -> bool {
+    let Ok(top) = top.canonicalize() else {
+        return false;
+    };
+    std::fs::read_dir(main.join(".git/worktrees"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let admin = entry.path();
+            let git_file = std::fs::read_to_string(admin.join("gitdir")).ok()?;
+            admin.join(git_file.trim()).parent()?.canonicalize().ok()
+        })
+        .any(|listed| listed == top)
 }
 
 /// The main repository's top folder for a worktree's `.git` file, which

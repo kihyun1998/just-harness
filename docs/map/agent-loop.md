@@ -14,7 +14,7 @@ A reply cut at `max_tokens`, or ending with `refusal` or any stop reason other t
 
 ## Tool results
 
-- One user message carries every result of a turn, in the order of the `tool_use` blocks, right after the assistant message. The SDK runner does the same. Claude Code's bundled `claude-api` skill adds that splitting them across messages trains the model to stop calling tools in parallel; that claim was not checked against the API docs.
+- One user message carries every result of a turn, in the order of the `tool_use` blocks, right after the assistant message. The SDK runner does the same. Claude Code's bundled `claude-api` skill adds that splitting them across messages trains the model to stop calling tools in parallel; that claim was not checked against the API docs. What the language servers published since the last request goes after them, as a text block ([language-servers](language-servers.md)).
 - An unknown tool name answers `Error: Tool '<name>' not found` with `is_error`, as the SDK does; a failing tool answers its error text with `is_error`. Neither stops the loop.
 - Calls in one turn run one after another, not concurrently, so two edits or commands from one reply cannot interleave.
 

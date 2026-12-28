@@ -33,6 +33,8 @@ claude -p --resume <uuid> "second line" </dev/null    # same variables, from any
 
 Last run against Claude Code 2.1.358, on Windows (2026-12-24).
 
+For a language server, `--plugin-dir <folder>` loads a plugin whose `.claude-plugin/plugin.json` names `examples/fake_lsp.py` in `lspServers`. Its docstring says what it reacts to and what it logs. Its diagnostics come in the request after they are published, so give the model a call that takes a second in between.
+
 Read `messages` and `system` in the log. To measure the home folder's own files, set `HOME` to a scratch folder and unset `CLAUDE_CONFIG_DIR`. For worktrees, `git worktree add --orphan -b <name> <path>` needs no commit in the scratch repository.
 
 ## Driving this harness

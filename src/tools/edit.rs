@@ -1,9 +1,8 @@
 use serde_json::{Value, json};
 
 use super::{
-    FileSeen, Tool, ToolContext, ToolFuture, ToolOutput, bool_arg, existing_text,
-    modified_since_seen, path_and_target, path_key, push_lines, str_arg, whole_file_note,
-    write_whole,
+    Tool, ToolContext, ToolFuture, ToolOutput, bool_arg, existing_text, modified_since_seen,
+    path_and_target, path_key, push_lines, str_arg, whole_file_note, write_whole,
 };
 use crate::api;
 
@@ -89,7 +88,7 @@ fn edit(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
         write_whole(&path, new, &shown)?;
         return Ok(
             ToolOutput::ok(format!("Wrote {shown} ({} lines)", new.lines().count()))
-                .with_seen(FileSeen::written(&path, new.as_bytes())),
+                .with_written(&path, new),
         );
     }
     let Some(content) = content else {
@@ -139,8 +138,7 @@ fn edit(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
     let updated = content.replace(&old, &new);
     std::fs::write(&path, &updated).map_err(|e| format!("{shown}: {e}"))?;
     let note = if changed { CHANGED_NOTE } else { "" };
-    Ok(ToolOutput::ok(format!("{summary}{note}"))
-        .with_seen(FileSeen::written(&path, updated.as_bytes())))
+    Ok(ToolOutput::ok(format!("{summary}{note}")).with_written(&path, updated))
 }
 
 fn find(content: &str, old: &str, new: &str) -> Option<(String, String)> {

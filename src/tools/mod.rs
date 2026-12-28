@@ -39,6 +39,17 @@ pub struct ToolOutput {
     /// The file the call read or wrote, as it was then; [`ToolSet::call`]
     /// records it in the [`ToolContext`].
     pub seen: Option<FileSeen>,
+    /// The file the call wrote.
+    pub written: Option<FileWritten>,
+}
+
+/// A file as a tool wrote it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileWritten {
+    /// The file, resolved.
+    pub path: PathBuf,
+    /// Its whole content.
+    pub text: String,
 }
 
 impl ToolOutput {
@@ -49,6 +60,7 @@ impl ToolOutput {
             after: None,
             is_error: false,
             seen: None,
+            written: None,
         }
     }
 
@@ -59,12 +71,27 @@ impl ToolOutput {
             after: None,
             is_error: true,
             seen: None,
+            written: None,
         }
     }
 
     /// This output, saying it read or wrote the file `seen`.
     pub fn with_seen(self, seen: Option<FileSeen>) -> Self {
         Self { seen, ..self }
+    }
+
+    /// This output, saying it wrote the file at `path` with `text`, its whole
+    /// content now.
+    pub fn with_written(self, path: &Path, text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self {
+            seen: FileSeen::written(path, text.as_bytes()),
+            written: Some(FileWritten {
+                path: path.to_path_buf(),
+                text,
+            }),
+            ..self
+        }
     }
 
     /// This output as the `tool_result` answering the call `tool_use_id`.

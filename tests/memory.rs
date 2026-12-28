@@ -1,11 +1,13 @@
 use std::path::Path;
 
 use just_harness::api::Role;
+use just_harness::lsp::ServerConfig;
 use just_harness::memory::{
     ContextFile, ContextUpdate, INDEX_MAX_BYTES, INDEX_MAX_LINES, InstructionFiles, MAX_FILE_BYTES,
-    Settings, context_update, index_excerpt, instruction_files, load_context, memory_dir,
-    project_context,
+    Settings, consent_root, context_update, index_excerpt, instruction_files, load_context,
+    memory_dir, project_context, project_root,
 };
+use serde_json::{Value, json};
 
 fn write(dir: &Path, path: &str, content: &str) {
     let path = dir.join(path);
@@ -134,6 +136,177 @@ fn settings_come_from_the_file_and_default_when_it_is_missing() {
 
     std::fs::write(&path, "not json").unwrap();
     assert!(Settings::load(&path).is_err());
+}
+
+fn servers_of(value: Value) -> Result<Vec<ServerConfig>, String> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    std::fs::write(&path, json!({ "lspServers": value }).to_string()).unwrap();
+    Settings::load(&path)
+        .map(|settings| settings.lsp_servers)
+        .inspect_err(|error| assert!(error.contains("settings.json"), "{error}"))
+}
+
+#[test]
+fn language_servers_come_from_the_settings_under_claude_codes_names() {
+    assert_eq!(Settings::default().lsp_servers, []);
+    let servers = servers_of(json!({
+        "go": { "command": "gopls", "extensionToLanguage": { ".go": "go" } },
+        "rust": {
+            "command": "/opt/my tools/rust-analyzer",
+            "args": ["--stdio"],
+            "extensionToLanguage": { ".RS": "rust" },
+            "env": { "RUST_LOG": "error" },
+            "initializationOptions": { "checkOnSave": false }
+        }
+    }))
+    .unwrap();
+
+    assert_eq!(servers.len(), 2);
+    assert_eq!(
+        (servers[0].name.as_str(), servers[0].command.as_str()),
+        ("go", "gopls")
+    );
+    assert!(servers[0].args.is_empty() && servers[0].env.is_empty());
+    assert_eq!(servers[0].initialization_options, None);
+    let rust = &servers[1];
+    assert_eq!(rust.command, "/opt/my tools/rust-analyzer");
+    assert_eq!(rust.args, ["--stdio"]);
+    assert_eq!(rust.env["RUST_LOG"], "error");
+    assert_eq!(
+        rust.initialization_options,
+        Some(json!({ "checkOnSave": false }))
+    );
+    assert_eq!(rust.language_of(Path::new("/p/src/main.rs")), Some("rust"));
+    assert_eq!(rust.language_of(Path::new("/p/src/MAIN.Rs")), Some("rust"));
+    assert_eq!(rust.language_of(Path::new("/p/rs")), None);
+    assert_eq!(rust.language_of(Path::new("/p/main.go")), None);
+}
+
+#[test]
+fn a_language_server_setting_that_would_not_be_followed_is_an_error_naming_it() {
+    let with = |field: &str, value: Value| {
+        let mut config = json!({ "command": "x", "extensionToLanguage": { ".x": "x" } });
+        config[field] = value;
+        json!({ "one": config })
+    };
+    assert!(servers_of(with("args", json!([]))).is_ok());
+    for (servers, named) in [
+        (with("maxRestarts", json!(5)), "maxRestarts"),
+        (with("comand", json!("x")), "comand"),
+        (with("command", json!("")), "command"),
+        (with("command", json!("gopls serve")), "args"),
+        (with("args", json!("serve")), "args"),
+        (with("args", json!([1])), "args"),
+        (with("env", json!({ "A": 1 })), "env"),
+        (
+            with("extensionToLanguage", json!({})),
+            "extensionToLanguage",
+        ),
+        (with("extensionToLanguage", json!({ "x": "x" })), "\"x\""),
+        (with("extensionToLanguage", json!({ ".": "x" })), "\".\""),
+        (
+            with("extensionToLanguage", json!({ ".d.ts": "x" })),
+            ".d.ts",
+        ),
+        (
+            with("extensionToLanguage", json!({ ".x": "x", ".X": "x" })),
+            "twice",
+        ),
+        (json!({ "one": "gopls" }), "object"),
+        (
+            json!({ "one": { "extensionToLanguage": { ".x": "x" } } }),
+            "command",
+        ),
+    ] {
+        let error = servers_of(servers.clone()).expect_err(&servers.to_string());
+        assert!(
+            error.contains("lspServers.one") && error.contains(named),
+            "{servers}: {error}"
+        );
+    }
+    let error = servers_of(json!(["gopls"])).unwrap_err();
+    assert!(error.contains("lspServers"), "{error}");
+
+    let config = json!({ "command": "x", "extensionToLanguage": { ".x": "x" } });
+    let error = servers_of(json!({ "one": config, "two": config })).unwrap_err();
+    assert!(
+        error.contains("lspServers.two") && error.contains(".x") && error.contains("one"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_answer_holds_for_the_repository_and_its_worktrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let top = &dir.path().canonicalize().unwrap();
+    with_worktree(top, "r/.git", "wt");
+    std::fs::create_dir_all(top.join("r/src")).unwrap();
+    std::fs::create_dir_all(top.join("wt/src")).unwrap();
+    std::fs::create_dir_all(top.join("plain")).unwrap();
+
+    assert_eq!(consent_root(&top.join("r/src")), top.join("r"));
+    assert_eq!(consent_root(&top.join("wt/src")), top.join("r"));
+    assert_eq!(consent_root(&top.join("plain")), top.join("plain"));
+}
+
+#[test]
+fn an_answer_holds_for_a_worktree_linked_by_relative_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let top = &dir.path().canonicalize().unwrap();
+    with_worktree(top, "r/.git", "wt");
+    let admin = top.join("r/.git/worktrees/wt");
+    std::fs::write(admin.join("gitdir"), "../../../../wt/.git\n").unwrap();
+    std::fs::write(top.join("wt/.git"), "gitdir: ../r/.git/worktrees/wt\n").unwrap();
+
+    assert_eq!(consent_root(&top.join("wt")), top.join("r"));
+}
+
+#[test]
+fn worktrees_of_bare_repositories_side_by_side_get_an_answer_each() {
+    let dir = tempfile::tempdir().unwrap();
+    let top = &dir.path().canonicalize().unwrap();
+    for (repository, worktree) in [("a.git", "a-wt"), ("b.git", "b-wt")] {
+        with_worktree(top, repository, worktree);
+        assert_eq!(project_root(&top.join(worktree)), *top);
+        assert_eq!(consent_root(&top.join(worktree)), top.join(worktree));
+    }
+}
+
+#[test]
+fn a_git_file_naming_the_folder_above_gets_an_answer_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let top = &dir.path().canonicalize().unwrap();
+    writes(top, &["evil/src/a.rs", "evil/gd/HEAD"]);
+    std::fs::write(top.join("evil/.git"), "gitdir: gd\n").unwrap();
+    std::fs::write(top.join("evil/gd/commondir"), "..\n").unwrap();
+
+    assert_eq!(project_root(&top.join("evil/src")), *top);
+    assert_eq!(consent_root(&top.join("evil/src")), top.join("evil"));
+}
+
+#[test]
+fn a_git_link_to_a_worktrees_file_gets_an_answer_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let top = &dir.path().canonicalize().unwrap();
+    with_worktree(top, "r/.git", "wt");
+    std::fs::create_dir(top.join("evil")).unwrap();
+    std::os::unix::fs::symlink(top.join("wt/.git"), top.join("evil/.git")).unwrap();
+
+    assert_eq!(consent_root(&top.join("evil")), top.join("evil"));
+    assert_eq!(consent_root(&top.join("wt")), top.join("r"));
+}
+
+#[test]
+fn a_folder_posing_as_a_worktree_gets_an_answer_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let top = &dir.path().canonicalize().unwrap();
+    with_worktree(top, "r/.git", "wt");
+    std::fs::create_dir_all(top.join("evil/src")).unwrap();
+    std::fs::copy(top.join("wt/.git"), top.join("evil/.git")).unwrap();
+
+    assert_eq!(project_root(&top.join("evil/src")), top.join("r"));
+    assert_eq!(consent_root(&top.join("evil/src")), top.join("evil"));
 }
 
 #[test]
@@ -986,6 +1159,11 @@ fn with_worktree(top: &Path, git_folder: &str, worktree: &str) {
     std::fs::create_dir_all(&admin).unwrap();
     std::fs::write(admin.join("commondir"), "../..\n").unwrap();
     std::fs::create_dir_all(top.join(worktree)).unwrap();
+    std::fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", top.join(worktree).join(".git").display()),
+    )
+    .unwrap();
     std::fs::write(
         top.join(worktree).join(".git"),
         format!("gitdir: {}\n", admin.canonicalize().unwrap().display()),

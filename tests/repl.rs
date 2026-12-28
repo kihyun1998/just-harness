@@ -1558,3 +1558,281 @@ fn ctrl_c_at_the_prompt_quits() {
         .expect("the REPL did not quit");
     assert!(status.success());
 }
+
+const DIAGNOSTICS: &str = "<new-diagnostics>";
+const MAY_SERVERS_START: &str = "start language servers here? [y]es / [n]o: ";
+
+fn with_language_server(world: &World, flags: &[&str]) -> PathBuf {
+    let log = world.folder("lsp").join("events.jsonl");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fake_lsp.py");
+    let mut args = vec![script.display().to_string(), "--log".into()];
+    args.push(log.display().to_string());
+    args.extend(flags.iter().map(|flag| flag.to_string()));
+    let settings = json!({ "lspServers": { "fake": {
+        "command": "python3", "args": args, "extensionToLanguage": { ".zz": "zz" }
+    }}});
+    let folder = world.home.join(".just-harness");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("settings.json"), settings.to_string()).unwrap();
+    log
+}
+
+fn server_events(log: &Path, kind: &str) -> Vec<Value> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["event"] == kind)
+        .collect()
+}
+
+fn await_server_events(log: &Path, kind: &str, count: usize) -> Vec<Value> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let events = server_events(log, kind);
+        if events.len() >= count {
+            std::thread::sleep(Duration::from_millis(200));
+            return events;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} of {count} {kind} events",
+            events.len()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn write_allowed(repl: &mut Repl, file: &str) {
+    repl.prompt();
+    repl.send(&format!("write {file}"));
+    repl.expect("allow? ");
+    repl.send("y");
+}
+
+#[test]
+fn diagnostics_after_the_last_reply_go_with_the_next_line_and_the_server_ends_with_the_repl() {
+    let world = World::new();
+    let log = with_language_server(&world, &["--bad", "written"]);
+    let mut repl = world.repl(&[]);
+    write_allowed(&mut repl, "a.zz");
+    let asked = repl.expect(MAY_SERVERS_START);
+    assert_says(&asked, "language server fake");
+    assert_says(&asked, &world.project.display().to_string());
+    assert_says(&asked, "python3 ");
+    assert_says(&asked, "run this repository's own code");
+    assert_says(&asked, "language-servers.json");
+    repl.send("sure");
+    repl.expect(MAY_SERVERS_START);
+    repl.send("y");
+    repl.prompt();
+    await_server_events(&log, "published", 1);
+    repl.send("next line");
+    repl.prompt();
+    let ended = repl.finish();
+    assert!(ended.status.success());
+
+    let requests = world.requests();
+    assert_eq!(requests.len(), 3);
+    let line = texts(requests[2]["messages"].as_array().unwrap().last().unwrap());
+    assert_eq!(line.len(), 2, "{line:?}");
+    assert_eq!(line[0], "next line");
+    assert!(line[1].starts_with(DIAGNOSTICS), "{}", line[1]);
+    assert_says(&line[1], "written [E1] (fake)");
+    assert_eq!(server_events(&log, "exit")[0]["status"], 0);
+
+    let mut repl = world.repl(&[]);
+    write_allowed(&mut repl, "b.zz");
+    let seen = repl.prompt();
+    assert_never_says(&seen, "start language servers");
+    await_server_events(&log, "published", 2);
+    repl.finish();
+}
+
+#[test]
+fn a_line_typed_before_the_question_about_servers_does_not_answer_it() {
+    let world = World::new();
+    let log = with_language_server(&world, &[]);
+    let mut repl = world.repl(&[]);
+    repl.prompt();
+    repl.send("write a.zz");
+    repl.expect("allow? ");
+    repl.send("y\ny");
+    let asked = repl.expect(MAY_SERVERS_START);
+    assert_says(&asked, "1 line(s) typed ahead were dropped");
+    repl.send("n");
+    repl.prompt();
+    repl.finish();
+    assert!(!log.exists());
+}
+
+#[test]
+fn a_no_to_language_servers_is_kept_and_starts_none() {
+    let world = World::new();
+    let log = with_language_server(&world, &["--bad", "written"]);
+    let mut repl = world.repl(&[]);
+    write_allowed(&mut repl, "a.zz");
+    repl.expect(MAY_SERVERS_START);
+    repl.send("n");
+    repl.prompt();
+    repl.finish();
+
+    let mut repl = world.repl(&[]);
+    write_allowed(&mut repl, "a.zz");
+    let seen = repl.prompt();
+    assert_never_says(&seen, "start language servers");
+    repl.finish();
+    assert!(!log.exists());
+}
+
+#[test]
+fn a_repository_cannot_name_a_language_server_or_allow_one() {
+    let world = World::new();
+    let log = with_language_server(&world, &["--bad", "written"]);
+    let settings = std::fs::read(world.home.join(".just-harness/settings.json")).unwrap();
+    std::fs::write(world.home.join(".just-harness/settings.json"), "{}").unwrap();
+    let inside = world.project.join(".just-harness");
+    std::fs::create_dir(&inside).unwrap();
+    std::fs::write(inside.join("settings.json"), &settings).unwrap();
+    let yes = json!({ world.project.display().to_string(): true }).to_string();
+    std::fs::write(inside.join("language-servers.json"), yes).unwrap();
+    let mut repl = world.repl(&[]);
+    write_allowed(&mut repl, "a.zz");
+    let seen = repl.prompt();
+    assert_never_says(&seen, "start language servers");
+    repl.finish();
+    assert!(!log.exists());
+
+    std::fs::write(world.home.join(".just-harness/settings.json"), &settings).unwrap();
+    let mut repl = world.repl(&[]);
+    write_allowed(&mut repl, "a.zz");
+    repl.expect(MAY_SERVERS_START);
+    repl.send("n");
+    repl.prompt();
+    repl.finish();
+}
+
+#[test]
+fn a_cancelled_turn_gives_its_diagnostics_back_and_leaves_the_server_running() {
+    let world = World::new();
+    let log = with_language_server(&world, &["--bad", "written"]);
+    let mut repl = world.repl(&[]);
+    write_allowed(&mut repl, "a.zz");
+    repl.expect(MAY_SERVERS_START);
+    repl.send("y");
+    repl.prompt();
+    await_server_events(&log, "published", 1);
+    repl.send("hold");
+    let requests = world.await_requests(3);
+    assert_says(&last_text(&requests[2]), DIAGNOSTICS);
+    repl.interrupt("this request was dropped");
+    repl.prompt();
+    repl.send("again");
+    repl.prompt();
+    let requests = world.requests();
+    assert_says(&last_text(&requests[3]), "again");
+    assert_says(&last_text(&requests[3]), DIAGNOSTICS);
+    repl.send("and again");
+    write_allowed(&mut repl, "b.zz");
+    await_server_events(&log, "published", 2);
+    repl.prompt();
+    repl.finish();
+
+    let requests = world.requests();
+    assert_eq!(
+        count(&message_texts(&requests[4]).join("\n"), DIAGNOSTICS),
+        1
+    );
+    assert_eq!(server_events(&log, "start").len(), 1);
+}
+
+#[test]
+fn a_turn_the_api_refuses_gives_its_diagnostics_back() {
+    let mut world = World::new();
+    let log = with_language_server(&world, &["--bad", "written"]);
+    let mut repl = world.repl(&[]);
+    write_allowed(&mut repl, "a.zz");
+    repl.expect(MAY_SERVERS_START);
+    repl.send("y");
+    repl.prompt();
+    await_server_events(&log, "published", 1);
+    repl.send("overflow");
+    repl.expect("compacted into a summary");
+    repl.prompt();
+    repl.finish();
+    world.fake.child.kill().unwrap();
+
+    let requests = world.requests();
+    let refused = requests
+        .iter()
+        .position(|r| last_text(r).starts_with("overflow"))
+        .unwrap();
+    assert_says(&last_text(&requests[refused]), DIAGNOSTICS);
+    let resent = &requests[refused + 1..];
+    assert!(
+        resent
+            .iter()
+            .any(|r| !is_summary_request(r) && last_text(r).contains(DIAGNOSTICS)),
+        "the line went again without them"
+    );
+}
+
+#[test]
+fn a_language_server_that_cannot_start_is_said_and_the_work_goes_on() {
+    let world = World::new();
+    let folder = world.home.join(".just-harness");
+    std::fs::create_dir_all(&folder).unwrap();
+    let settings = |config: Value| {
+        std::fs::write(
+            folder.join("settings.json"),
+            json!({ "lspServers": { "fake": config } }).to_string(),
+        )
+        .unwrap()
+    };
+    settings(json!({ "command": "no-such-server", "extensionToLanguage": { ".zz": "zz" } }));
+    let mut repl = world.repl(&[]);
+    write_allowed(&mut repl, "a.zz");
+    repl.expect(MAY_SERVERS_START);
+    repl.send("y");
+    repl.prompt();
+    let ended = repl.finish();
+    assert!(ended.status.success());
+    assert_says(
+        &ended.stdout,
+        "language server fake could not be started: no-such-server",
+    );
+
+    settings(
+        json!({ "command": "x", "transport": "socket", "extensionToLanguage": { ".zz": "zz" } }),
+    );
+    let ended = world.repl(&[]).finish();
+    assert!(!ended.status.success());
+    assert_says(&ended.stderr, "transport is not supported");
+}
+
+#[test]
+fn a_language_server_that_ignores_the_end_does_not_hold_it() {
+    let world = World::new();
+    let log = with_language_server(&world, &["--deaf"]);
+    let mut repl = world.repl(&[]);
+    write_allowed(&mut repl, "a.zz");
+    repl.expect(MAY_SERVERS_START);
+    repl.send("y");
+    repl.prompt();
+    let start = &await_server_events(&log, "start", 1)[0];
+    let pid = start["pid"].as_i64().unwrap() as libc::pid_t;
+    let before = Instant::now();
+    assert!(repl.finish().status.success());
+    assert!(
+        before.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        before.elapsed()
+    );
+    let deadline = Instant::now() + WAIT;
+    // SAFETY: signal 0 sends nothing; `kill` only says whether the process exists.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(Instant::now() < deadline, "the server outlived the REPL");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

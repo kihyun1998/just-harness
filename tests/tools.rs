@@ -1581,6 +1581,13 @@ impl just_harness::agent::Approver for DenyAll {
         self.0.push(request.name.to_string());
         just_harness::agent::Approval::Deny(None)
     }
+
+    async fn start_servers(
+        &mut self,
+        _question: &just_harness::lsp::StartQuestion,
+    ) -> Option<bool> {
+        None
+    }
 }
 
 #[tokio::test]
@@ -1653,6 +1660,13 @@ impl just_harness::agent::Approver for Recorder {
             request.key.clone(),
         ));
         just_harness::agent::Approval::Allow
+    }
+
+    async fn start_servers(
+        &mut self,
+        _question: &just_harness::lsp::StartQuestion,
+    ) -> Option<bool> {
+        None
     }
 }
 

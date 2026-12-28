@@ -8,7 +8,8 @@ use crate::api::{
     StopReason, Transport, Usage,
 };
 use crate::clearing::{RemovedBlock, remove_refused_block, removed_text};
-use crate::tools::{ToolContext, ToolOutput, ToolSet};
+use crate::lsp::{LanguageServers, StartQuestion};
+use crate::tools::{FileWritten, ToolContext, ToolOutput, ToolSet};
 
 pub const DEFAULT_MAX_ITERATIONS: u32 = 50;
 
@@ -51,17 +52,26 @@ pub struct ApprovalRequest<'a> {
     pub key: String,
 }
 
-/// Decides tool calls whose tool needs approval.
+/// Decides tool calls whose tool needs approval, and whether language
+/// servers may start.
 pub trait Approver {
     fn approve(&mut self, request: &ApprovalRequest<'_>) -> impl Future<Output = Approval>;
+
+    /// The user's answer, which is saved; `None` when there is none, so
+    /// that it is asked again at the next change.
+    fn start_servers(&mut self, question: &StartQuestion) -> impl Future<Output = Option<bool>>;
 }
 
-/// Allows every call.
+/// Allows every call, and leaves the question about language servers open.
 pub struct AllowAll;
 
 impl Approver for AllowAll {
     async fn approve(&mut self, _request: &ApprovalRequest<'_>) -> Approval {
         Approval::Allow
+    }
+
+    async fn start_servers(&mut self, _question: &StartQuestion) -> Option<bool> {
+        None
     }
 }
 
@@ -103,6 +113,9 @@ pub struct Agent<T: Transport> {
     /// Tool definitions sent in place of `tools`' own; calls still run
     /// through `tools`.
     pub tool_definitions: Option<Vec<crate::api::Tool>>,
+    /// Told of the files the tools write; what they report goes after the
+    /// next results.
+    pub language_servers: LanguageServers,
 }
 
 impl<T: Transport> Agent<T> {
@@ -123,6 +136,7 @@ impl<T: Transport> Agent<T> {
             max_iterations: DEFAULT_MAX_ITERATIONS,
             prompt_cache: true,
             tool_definitions: None,
+            language_servers: LanguageServers::default(),
         }
     }
 
@@ -266,7 +280,7 @@ impl<T: Transport> Agent<T> {
                 continue;
             };
             observer.on_tool_call(name, input);
-            let output = if stopped {
+            let mut output = if stopped {
                 ToolOutput::error(not_run(USER_STOPPED))
             } else if self.tools.needs_approval(name) {
                 let (preview, key) = self.tools.approval_view(name, input, &self.context);
@@ -291,11 +305,21 @@ impl<T: Transport> Agent<T> {
                 self.tools.call(name, input, &self.context).await
             };
             observer.on_tool_result(name, &output);
+            if let Some(file) = output.written.take() {
+                self.tell_servers(file, approver).await;
+            }
             results.push(output.to_result(id));
             after.extend(output.after.map(ContentBlock::text));
         }
         let no_calls = results.is_empty();
         results.extend(after);
+        if !no_calls {
+            results.extend(
+                self.language_servers
+                    .take_diagnostics()
+                    .map(ContentBlock::text),
+            );
+        }
         (!no_calls).then_some((
             MessageParam {
                 role: Role::User,
@@ -303,6 +327,17 @@ impl<T: Transport> Agent<T> {
             },
             stopped,
         ))
+    }
+
+    /// Tells the language servers of a file a tool wrote, once the user has
+    /// said whether they may start.
+    async fn tell_servers(&self, file: FileWritten, approver: &mut impl Approver) {
+        if let Some(question) = self.language_servers.question(&file.path)
+            && let Some(yes) = approver.start_servers(&question).await
+        {
+            self.language_servers.answer(yes);
+        }
+        self.language_servers.written(file.path, file.text);
     }
 }
 

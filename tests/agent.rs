@@ -7,7 +7,8 @@ use just_harness::agent::{
 };
 use just_harness::api::{self, Client, ContentBlock, MessageParam, Role, StopReason};
 use just_harness::clearing::RemovedBlock;
-use just_harness::tools::{Tool, ToolContext, ToolFuture, ToolOutput, ToolSet};
+use just_harness::lsp::{Consent, LanguageServers, ServerConfig, StartQuestion};
+use just_harness::tools::{Tool, ToolContext, ToolFuture, ToolOutput, ToolSet, builtin};
 use serde_json::{Value, json};
 use support::{FakeTransport, config, sent_body, text_reply, tool_reply, user};
 
@@ -350,6 +351,9 @@ fn guarded(name: &'static str) -> &'static Echo {
 struct Scripted {
     answers: std::collections::VecDeque<Approval>,
     asked: Vec<(String, Value)>,
+    /// Answers to the question about language servers.
+    server_answers: std::collections::VecDeque<Option<bool>>,
+    server_questions: Vec<StartQuestion>,
 }
 
 impl Scripted {
@@ -357,6 +361,8 @@ impl Scripted {
         Self {
             answers: answers.into(),
             asked: Vec::new(),
+            server_answers: Default::default(),
+            server_questions: Vec::new(),
         }
     }
 }
@@ -368,6 +374,13 @@ impl Approver for Scripted {
         self.answers
             .pop_front()
             .expect("asked more often than scripted")
+    }
+
+    async fn start_servers(&mut self, question: &StartQuestion) -> Option<bool> {
+        self.server_questions.push(question.clone());
+        self.server_answers
+            .pop_front()
+            .expect("asked about servers more often than scripted")
     }
 }
 
@@ -1255,4 +1268,207 @@ async fn a_refusal_naming_a_place_without_its_kind_of_block_takes_the_newest() {
         sent["messages"][2]["content"][0]["content"][0]["type"],
         "text"
     );
+}
+
+/// Waits until the fake language server has published as often as its input
+/// says, and what it published has had time to arrive.
+struct AwaitPublished(std::path::PathBuf);
+
+impl Tool for AwaitPublished {
+    fn definition(&self) -> api::Tool {
+        api::Tool {
+            name: "await_published".into(),
+            description: "test tool".into(),
+            input_schema: json!({ "type": "object" }),
+            cache_control: None,
+        }
+    }
+
+    fn call<'a>(&'a self, input: &'a Value, _ctx: &'a ToolContext) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let count = input["count"].as_u64().unwrap() as usize;
+            for _ in 0..3000 {
+                let log = std::fs::read_to_string(&self.0).unwrap_or_default();
+                if log.matches(r#""event": "published""#).count() >= count {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    return ToolOutput::ok("published");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            ToolOutput::error("nothing was published")
+        })
+    }
+
+    fn needs_approval(&self) -> bool {
+        false
+    }
+}
+
+/// An agent with the built-in tools, [`AwaitPublished`], and the fake language
+/// server for `.zz` files, not yet allowed to start.
+fn agent_with_servers(
+    transport: &FakeTransport,
+) -> (Agent<&FakeTransport>, [tempfile::TempDir; 2]) {
+    let outside = tempfile::tempdir().unwrap();
+    let log = outside.path().join("lsp.jsonl");
+    let (mut agent, dir) = agent(transport, builtin().with(AwaitPublished(log.clone())));
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fake_lsp.py");
+    let configs = ServerConfig::parse_all(&json!({ "fake": {
+        "command": "python3",
+        "args": [script, "--log", log],
+        "extensionToLanguage": { ".zz": "zz" }
+    }}))
+    .unwrap();
+    let root = agent.context.root().to_path_buf();
+    agent.language_servers = LanguageServers::new(
+        configs,
+        &root,
+        Consent::new(outside.path().join("answers.json"), &root),
+    );
+    (agent, [dir, outside])
+}
+
+fn content(transport: &FakeTransport, request: usize) -> Vec<Value> {
+    sent_body(transport, request)["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn diagnostics_published_after_an_edit_follow_the_next_results() {
+    let transport = FakeTransport::new()
+        .respond(
+            200,
+            vec![&tool_reply(
+                &[(
+                    "toolu_1",
+                    "write_file",
+                    json!({ "path": "a.zz", "content": "BAD one\nBAD two\n" }),
+                )],
+                "tool_use",
+            )],
+        )
+        .respond(
+            200,
+            vec![&tool_reply(
+                &[
+                    ("toolu_2", "await_published", json!({ "count": 1 })),
+                    ("toolu_3", "search", json!({ "pattern": "one" })),
+                ],
+                "tool_use",
+            )],
+        )
+        .respond(
+            200,
+            vec![&tool_reply(
+                &[
+                    (
+                        "toolu_4",
+                        "edit_file",
+                        json!({ "path": "a.zz", "old_string": "BAD one", "new_string": "fine" }),
+                    ),
+                    ("toolu_5", "await_published", json!({ "count": 2 })),
+                ],
+                "tool_use",
+            )],
+        )
+        .respond(200, vec![&text_reply("ok", "end_turn")]);
+    let (agent, _dirs) = agent_with_servers(&transport);
+    let mut approver = Scripted::new(vec![Approval::Allow, Approval::Allow]);
+    approver.server_answers = [Some(true)].into();
+    let mut history = vec![user("go")];
+    agent
+        .run_turn(&mut history, &mut (), &mut approver)
+        .await
+        .unwrap();
+
+    let first = content(&transport, 1);
+    assert_eq!(first.len(), 1, "the edit does not wait: {first:?}");
+    let second = content(&transport, 2);
+    let kinds: Vec<&Value> = second.iter().map(|block| &block["type"]).collect();
+    assert_eq!(kinds, ["tool_result", "tool_result", "text"]);
+    let text = second[2]["text"].as_str().unwrap();
+    assert!(text.starts_with("<new-diagnostics>"), "{text}");
+    assert!(
+        text.contains("BAD one") && text.contains("BAD two"),
+        "{text}"
+    );
+    let third = content(&transport, 3);
+    let text = third[2]["text"].as_str().unwrap();
+    assert!(
+        !text.contains("BAD one") && text.contains("BAD two"),
+        "{text}"
+    );
+    assert_eq!(approver.server_questions.len(), 1);
+    assert!(approver.server_questions[0].command.starts_with("python3 "));
+}
+
+#[tokio::test]
+async fn the_question_about_servers_comes_after_a_change_and_until_it_is_answered() {
+    let write = |id, path, content| {
+        let input = json!({ "path": path, "content": content });
+        tool_reply(&[(id, "write_file", input)], "tool_use")
+    };
+    let transport = FakeTransport::new()
+        .respond(200, vec![&write("toolu_1", "a.txt", "text")])
+        .respond(200, vec![&write("toolu_2", "a.zz", "denied")])
+        .respond(200, vec![&write("toolu_3", "../a.zz", "refused")])
+        .respond(200, vec![&write("toolu_4", "a.zz", "BAD one")])
+        .respond(200, vec![&write("toolu_5", "a.zz", "BAD two")])
+        .respond(200, vec![&write("toolu_6", "a.zz", "BAD three")])
+        .respond(200, vec![&text_reply("ok", "end_turn")]);
+    let (agent, dirs) = agent_with_servers(&transport);
+    let mut approver = Scripted::new(vec![
+        Approval::Allow,
+        Approval::Deny(None),
+        Approval::Allow,
+        Approval::Allow,
+        Approval::Allow,
+        Approval::Allow,
+    ]);
+    approver.server_answers = [None, Some(false)].into();
+    agent
+        .run_turn(&mut vec![user("go")], &mut (), &mut approver)
+        .await
+        .unwrap();
+
+    assert_eq!(approver.server_questions.len(), 2);
+    assert!(approver.asked.len() == 6 && approver.server_answers.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(dirs[0].path().join("a.zz")).unwrap(),
+        "BAD three"
+    );
+    assert!(
+        !dirs[1].path().join("lsp.jsonl").exists(),
+        "no server started"
+    );
+}
+
+#[tokio::test]
+async fn allowing_every_call_does_not_answer_the_question_about_servers() {
+    let transport = FakeTransport::new()
+        .respond(
+            200,
+            vec![&tool_reply(
+                &[(
+                    "toolu_1",
+                    "write_file",
+                    json!({ "path": "a.zz", "content": "BAD" }),
+                )],
+                "tool_use",
+            )],
+        )
+        .respond(200, vec![&text_reply("ok", "end_turn")]);
+    let (agent, dirs) = agent_with_servers(&transport);
+    agent
+        .run_turn(&mut vec![user("go")], &mut (), &mut AllowAll)
+        .await
+        .unwrap();
+    assert!(!dirs[1].path().join("answers.json").exists());
+    assert!(!dirs[1].path().join("lsp.jsonl").exists());
 }
