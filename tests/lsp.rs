@@ -383,6 +383,20 @@ async fn a_dropped_turn_gives_back_what_it_said_of_other_files() {
 }
 
 #[tokio::test]
+async fn a_dropped_turn_gives_no_room_back_for_what_an_earlier_turn_kept() {
+    let world = World::new();
+    let servers = world.servers(&[]);
+    let others: String = (1..=3).map(|n| format!("OTHER o{n}.zz 10\n")).collect();
+    world.write(&servers, "a.zz", &(others + "SILENT\nLATER 1 o4.zz 8\n"));
+    world.published(3).await;
+    assert_eq!(lines_of(&servers.take_diagnostics().unwrap(), '⚠'), 30);
+    servers.turn_kept();
+    servers.turn_dropped();
+    world.published(4).await;
+    assert_eq!(servers.take_diagnostics(), None);
+}
+
+#[tokio::test]
 async fn thirty_fit_in_one_entry() {
     let world = World::new();
     let servers = world.servers(&[]);
