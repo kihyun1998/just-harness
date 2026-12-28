@@ -1,10 +1,11 @@
-//! Test doubles shared by the integration tests: a scripted transport and
-//! builders for SSE event streams.
+//! Test doubles shared by the integration tests: a scripted transport,
+//! builders for SSE event streams, and the fake language server.
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::stream;
@@ -175,7 +176,7 @@ pub fn user(text: &str) -> MessageParam {
 /// under `tests/fixtures/<scenario>/` (`NN.json` and `NN.body`), in order,
 /// each body cut into the chunks it arrived in.
 pub fn replay(scenario: &str) -> FakeTransport {
-    let dir = std::path::Path::new("tests/fixtures").join(scenario);
+    let dir = Path::new("tests/fixtures").join(scenario);
     let mut metas: Vec<_> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
         .map(|e| e.unwrap().path())
@@ -220,4 +221,74 @@ pub fn replay(scenario: &str) -> FakeTransport {
             .push_back(Ok((status, headers, chunks)));
     }
     transport
+}
+
+/// Calls `found` until it returns something, and fails the test after 30 seconds.
+pub async fn until<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(found) = found() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "waited for {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+pub fn alive(pid: &Value) -> bool {
+    let pid = pid.as_i64().unwrap() as libc::pid_t;
+    // SAFETY: signal 0 sends nothing; `kill` only says whether the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// The language server `examples/fake_lsp.py`, known by the log it writes.
+#[derive(Clone)]
+pub struct FakeLsp {
+    /// There only once a server has started.
+    pub log: PathBuf,
+}
+
+impl FakeLsp {
+    pub fn new(dir: &Path) -> Self {
+        Self {
+            log: dir.join("lsp.jsonl"),
+        }
+    }
+
+    /// Its entry under `lspServers`, for `.zz` files.
+    pub fn config(&self, flags: &[&str]) -> Value {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fake_lsp.py");
+        let mut args = vec![
+            script.display().to_string(),
+            "--log".into(),
+            self.log.display().to_string(),
+        ];
+        args.extend(flags.iter().map(|flag| flag.to_string()));
+        json!({ "command": "python3", "args": args, "extensionToLanguage": { ".zz": "zedzed" } })
+    }
+
+    /// The events of one kind it has logged so far.
+    pub fn events(&self, kind: &str) -> Vec<Value> {
+        std::fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'))
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["event"] == kind)
+            .collect()
+    }
+
+    pub async fn await_events(&self, kind: &str, count: usize) -> Vec<Value> {
+        until(&format!("{count} {kind} events"), || {
+            Some(self.events(kind)).filter(|events| events.len() >= count)
+        })
+        .await
+    }
+
+    /// Once it has published `count` times and what it published has had time
+    /// to arrive.
+    pub async fn published(&self, count: usize) {
+        self.await_events("published", count).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }

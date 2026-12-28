@@ -1,3 +1,5 @@
+mod support;
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
@@ -10,6 +12,7 @@ use just_harness::clearing::CLEARED;
 use just_harness::compaction::{LEFT_OUT, SUMMARY_PREFIX, SUMMARY_REQUEST};
 use just_harness::memory::memory_dir;
 use serde_json::{Value, json};
+use support::{FakeLsp, alive, until};
 use tempfile::TempDir;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -1562,46 +1565,17 @@ fn ctrl_c_at_the_prompt_quits() {
 const DIAGNOSTICS: &str = "<new-diagnostics>";
 const MAY_SERVERS_START: &str = "start language servers here? [y]es / [n]o: ";
 
-fn with_language_server(world: &World, flags: &[&str]) -> PathBuf {
-    let log = world.folder("lsp").join("events.jsonl");
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fake_lsp.py");
-    let mut args = vec![script.display().to_string(), "--log".into()];
-    args.push(log.display().to_string());
-    args.extend(flags.iter().map(|flag| flag.to_string()));
-    let settings = json!({ "lspServers": { "fake": {
-        "command": "python3", "args": args, "extensionToLanguage": { ".zz": "zz" }
-    }}});
+fn with_language_server(world: &World, flags: &[&str]) -> FakeLsp {
+    let lsp = FakeLsp::new(&world.folder("lsp"));
+    let settings = json!({ "lspServers": { "fake": lsp.config(flags) } });
     let folder = world.home.join(".just-harness");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("settings.json"), settings.to_string()).unwrap();
-    log
+    lsp
 }
 
-fn server_events(log: &Path, kind: &str) -> Vec<Value> {
-    std::fs::read_to_string(log)
-        .unwrap_or_default()
-        .split_inclusive('\n')
-        .filter(|line| line.ends_with('\n'))
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|event| event["event"] == kind)
-        .collect()
-}
-
-fn await_server_events(log: &Path, kind: &str, count: usize) -> Vec<Value> {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let events = server_events(log, kind);
-        if events.len() >= count {
-            std::thread::sleep(Duration::from_millis(200));
-            return events;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{} of {count} {kind} events",
-            events.len()
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+fn block_on<T>(future: impl Future<Output = T>) -> T {
+    tokio::runtime::Runtime::new().unwrap().block_on(future)
 }
 
 fn write_allowed(repl: &mut Repl, file: &str) {
@@ -1614,7 +1588,7 @@ fn write_allowed(repl: &mut Repl, file: &str) {
 #[test]
 fn diagnostics_after_the_last_reply_go_with_the_next_line_and_the_server_ends_with_the_repl() {
     let world = World::new();
-    let log = with_language_server(&world, &["--bad", "written"]);
+    let lsp = with_language_server(&world, &["--bad", "written"]);
     let mut repl = world.repl(&[]);
     write_allowed(&mut repl, "a.zz");
     let asked = repl.expect(MAY_SERVERS_START);
@@ -1627,7 +1601,7 @@ fn diagnostics_after_the_last_reply_go_with_the_next_line_and_the_server_ends_wi
     repl.expect(MAY_SERVERS_START);
     repl.send("y");
     repl.prompt();
-    await_server_events(&log, "published", 1);
+    block_on(lsp.published(1));
     repl.send("next line");
     repl.prompt();
     let ended = repl.finish();
@@ -1640,20 +1614,20 @@ fn diagnostics_after_the_last_reply_go_with_the_next_line_and_the_server_ends_wi
     assert_eq!(line[0], "next line");
     assert!(line[1].starts_with(DIAGNOSTICS), "{}", line[1]);
     assert_says(&line[1], "written [E1] (fake)");
-    assert_eq!(server_events(&log, "exit")[0]["status"], 0);
+    assert_eq!(lsp.events("exit")[0]["status"], 0);
 
     let mut repl = world.repl(&[]);
     write_allowed(&mut repl, "b.zz");
     let seen = repl.prompt();
     assert_never_says(&seen, "start language servers");
-    await_server_events(&log, "published", 2);
+    block_on(lsp.published(2));
     repl.finish();
 }
 
 #[test]
 fn a_line_typed_before_the_question_about_servers_does_not_answer_it() {
     let world = World::new();
-    let log = with_language_server(&world, &[]);
+    let lsp = with_language_server(&world, &[]);
     let mut repl = world.repl(&[]);
     repl.prompt();
     repl.send("write a.zz");
@@ -1664,13 +1638,13 @@ fn a_line_typed_before_the_question_about_servers_does_not_answer_it() {
     repl.send("n");
     repl.prompt();
     repl.finish();
-    assert!(!log.exists());
+    assert!(!lsp.log.exists());
 }
 
 #[test]
 fn a_no_to_language_servers_is_kept_and_starts_none() {
     let world = World::new();
-    let log = with_language_server(&world, &["--bad", "written"]);
+    let lsp = with_language_server(&world, &["--bad", "written"]);
     let mut repl = world.repl(&[]);
     write_allowed(&mut repl, "a.zz");
     repl.expect(MAY_SERVERS_START);
@@ -1683,13 +1657,13 @@ fn a_no_to_language_servers_is_kept_and_starts_none() {
     let seen = repl.prompt();
     assert_never_says(&seen, "start language servers");
     repl.finish();
-    assert!(!log.exists());
+    assert!(!lsp.log.exists());
 }
 
 #[test]
 fn a_repository_cannot_name_a_language_server_or_allow_one() {
     let world = World::new();
-    let log = with_language_server(&world, &["--bad", "written"]);
+    let lsp = with_language_server(&world, &["--bad", "written"]);
     let settings = std::fs::read(world.home.join(".just-harness/settings.json")).unwrap();
     std::fs::write(world.home.join(".just-harness/settings.json"), "{}").unwrap();
     let inside = world.project.join(".just-harness");
@@ -1702,7 +1676,7 @@ fn a_repository_cannot_name_a_language_server_or_allow_one() {
     let seen = repl.prompt();
     assert_never_says(&seen, "start language servers");
     repl.finish();
-    assert!(!log.exists());
+    assert!(!lsp.log.exists());
 
     std::fs::write(world.home.join(".just-harness/settings.json"), &settings).unwrap();
     let mut repl = world.repl(&[]);
@@ -1716,13 +1690,13 @@ fn a_repository_cannot_name_a_language_server_or_allow_one() {
 #[test]
 fn a_cancelled_turn_gives_its_diagnostics_back_and_leaves_the_server_running() {
     let world = World::new();
-    let log = with_language_server(&world, &["--bad", "written"]);
+    let lsp = with_language_server(&world, &["--bad", "written"]);
     let mut repl = world.repl(&[]);
     write_allowed(&mut repl, "a.zz");
     repl.expect(MAY_SERVERS_START);
     repl.send("y");
     repl.prompt();
-    await_server_events(&log, "published", 1);
+    block_on(lsp.published(1));
     repl.send("hold");
     let requests = world.await_requests(3);
     assert_says(&last_text(&requests[2]), DIAGNOSTICS);
@@ -1735,7 +1709,7 @@ fn a_cancelled_turn_gives_its_diagnostics_back_and_leaves_the_server_running() {
     assert_says(&last_text(&requests[3]), DIAGNOSTICS);
     repl.send("and again");
     write_allowed(&mut repl, "b.zz");
-    await_server_events(&log, "published", 2);
+    block_on(lsp.published(2));
     repl.prompt();
     repl.finish();
 
@@ -1744,19 +1718,19 @@ fn a_cancelled_turn_gives_its_diagnostics_back_and_leaves_the_server_running() {
         count(&message_texts(&requests[4]).join("\n"), DIAGNOSTICS),
         1
     );
-    assert_eq!(server_events(&log, "start").len(), 1);
+    assert_eq!(lsp.events("start").len(), 1);
 }
 
 #[test]
 fn a_turn_the_api_refuses_gives_its_diagnostics_back() {
     let mut world = World::new();
-    let log = with_language_server(&world, &["--bad", "written"]);
+    let lsp = with_language_server(&world, &["--bad", "written"]);
     let mut repl = world.repl(&[]);
     write_allowed(&mut repl, "a.zz");
     repl.expect(MAY_SERVERS_START);
     repl.send("y");
     repl.prompt();
-    await_server_events(&log, "published", 1);
+    block_on(lsp.published(1));
     repl.send("overflow");
     repl.expect("compacted into a summary");
     repl.prompt();
@@ -1814,14 +1788,14 @@ fn a_language_server_that_cannot_start_is_said_and_the_work_goes_on() {
 #[test]
 fn a_language_server_that_ignores_the_end_does_not_hold_it() {
     let world = World::new();
-    let log = with_language_server(&world, &["--deaf"]);
+    let lsp = with_language_server(&world, &["--deaf"]);
     let mut repl = world.repl(&[]);
     write_allowed(&mut repl, "a.zz");
     repl.expect(MAY_SERVERS_START);
     repl.send("y");
     repl.prompt();
-    let start = &await_server_events(&log, "start", 1)[0];
-    let pid = start["pid"].as_i64().unwrap() as libc::pid_t;
+    block_on(lsp.published(1));
+    let pid = &lsp.events("start")[0]["pid"];
     let before = Instant::now();
     assert!(repl.finish().status.success());
     assert!(
@@ -1829,10 +1803,5 @@ fn a_language_server_that_ignores_the_end_does_not_hold_it() {
         "{:?}",
         before.elapsed()
     );
-    let deadline = Instant::now() + WAIT;
-    // SAFETY: signal 0 sends nothing; `kill` only says whether the process exists.
-    while unsafe { libc::kill(pid, 0) } == 0 {
-        assert!(Instant::now() < deadline, "the server outlived the REPL");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    block_on(until("the server's end", || (!alive(pid)).then_some(())));
 }
